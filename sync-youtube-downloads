@@ -46,6 +46,10 @@ What counts as a channel line: the first word starts with http:// or https://
 skipped. URLs are compared exactly, ignoring a trailing '/'.
 
 Exit codes: 0 success, 1 file error, 2 usage or config error.
+
+Example:
+  $ProgName ~/notes/pages/musicians.md channels.txt music-videos
+  $ProgName --dry-run ~/notes/pages/youtubers.md channels.txt
 EOF
 }
 
@@ -64,136 +68,152 @@ script_dir() {
   cd "$(dirname "$path")" && pwd
 }
 
-dry_run=0
-env_file=""
-positional=()
-while [ $# -gt 0 ]; do
+# Print a path that awk will always open as a file. awk reads an operand of
+# the form name=value as a variable assignment and "-" as stdin, so a
+# relative path like "k=v" is prefixed with "./". Absolute paths start with
+# "/" and can't match either form, so they pass through unchanged.
+awk_file_operand() {
   case "$1" in
-    -h|--help) usage; exit 0 ;;
-    -n|--dry-run) dry_run=1 ;;
-    -e|--env-file)
-      [ $# -ge 2 ] || die "$1 needs a path"
-      env_file="$2"; shift ;;
-    --env-file=*) env_file="${1#*=}" ;;
-    --) shift; positional+=("$@"); break ;;
-    -*) die "unknown option: $1 (see --help)" ;;
-    *) positional+=("$1") ;;
+    /*) printf '%s' "$1" ;;
+    *) printf './%s' "$1" ;;
   esac
-  shift
-done
+}
 
-if [ ${#positional[@]} -lt 2 ] || [ ${#positional[@]} -gt 3 ]; then
-  usage >&2
-  exit 2
-fi
-source_file="${positional[0]}"
-dest_file="${positional[1]}"
-profile="${positional[2]:-}"
+main() {
+  local dry_run=0 env_file="" positional=()
+  local source_file dest_file profile profile_string="" candidate key found line available
+  local dest_missing="" dest_for_read new_lines count
 
-[ -f "$source_file" ] || die "source file not found: $source_file" 1
-[ -r "$source_file" ] || die "source file not readable: $source_file" 1
-if [ -e "$dest_file" ] && [ ! -f "$dest_file" ]; then
-  die "destination is not a regular file: $dest_file" 1
-fi
-
-profile_string=""
-if [ -n "$profile" ]; then
-  # Locate the env file.
-  if [ -z "$env_file" ] && [ -n "${SYD_ENV_FILE:-}" ]; then
-    env_file="$SYD_ENV_FILE"
-  fi
-  if [ -n "$env_file" ]; then
-    [ -f "$env_file" ] || die "env file not found: $env_file"
-  else
-    for candidate in \
-      "$(script_dir)/sync-youtube-downloads.env" \
-      "${XDG_CONFIG_HOME:-$HOME/.config}/sync-youtube-downloads/sync-youtube-downloads.env"; do
-      if [ -f "$candidate" ]; then env_file="$candidate"; break; fi
-    done
-    [ -n "$env_file" ] || die "profile '$profile' given but no env file found (see --help)"
-  fi
-
-  key="PROFILE_$(printf '%s' "$profile" | tr 'a-z-' 'A-Z_')"
-  case "$key" in
-    *[!A-Z0-9_]*) die "invalid profile name: $profile" ;;
-  esac
-
-  # Last occurrence wins. Read literally: no sourcing, no quote handling.
-  found=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    case "$line" in
-      "$key="*) profile_string="${line#*=}"; found=1 ;;
-      "export $key="*) profile_string="${line#*=}"; found=1 ;;
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      -n|--dry-run) dry_run=1 ;;
+      -e|--env-file)
+        [ $# -ge 2 ] || die "$1 needs a path"
+        env_file="$2"; shift ;;
+      --env-file=*) env_file="${1#*=}" ;;
+      --) shift; positional+=("$@"); break ;;
+      -*) die "unknown option: $1 (see --help)" ;;
+      *) positional+=("$1") ;;
     esac
-  done < "$env_file"
+    shift
+  done
 
-  if [ "$found" -ne 1 ]; then
-    available=$(sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' "$env_file" \
-      | tr 'A-Z_' 'a-z-' | sort -u | paste -sd ' ' -)
-    die "unknown profile '$profile' (no $key in $env_file). Available: ${available:-none}"
+  if [ ${#positional[@]} -lt 2 ] || [ ${#positional[@]} -gt 3 ]; then
+    usage >&2
+    exit 2
   fi
-  [ -n "$profile_string" ] || die "$key is empty in $env_file"
-fi
+  source_file="${positional[0]}"
+  dest_file="${positional[1]}"
+  profile="${positional[2]:-}"
 
-[ -e "$dest_file" ] || dest_missing=1
-dest_for_read="$dest_file"
-[ -e "$dest_file" ] || dest_for_read=/dev/null
-
-# Build the lines to append. The profile string goes through ENVIRON, not -v,
-# so awk doesn't interpret backslashes in it.
-new_lines=$(SYD_PROFILE_STRING="$profile_string" awk '
-  function url_key(u) { sub(/\/+$/, "", u); return u }
-  function first_url(line,   f) {
-    sub(/^[ \t]*-[ \t]+/, "", line)
-    sub(/^[ \t]+/, "", line)
-    split(line, f, /[ \t]+/)
-    return (f[1] ~ /^https?:\/\//) ? f[1] : ""
-  }
-  BEGIN { insert = ENVIRON["SYD_PROFILE_STRING"] }
-  phase == "dest" {                           # destination: collect URLs
-    sub(/\r$/, "")
-    u = first_url($0)
-    if (u != "") seen[url_key(u)] = 1
-    next
-  }
-  {                                            # source: emit new lines
-    sub(/\r$/, "")
-    line = $0
-    sub(/^[ \t]*-[ \t]+/, "", line)
-    sub(/^[ \t]+/, "", line)
-    u = first_url(line)
-    if (u == "" || (url_key(u) in seen)) next
-    seen[url_key(u)] = 1
-    rest = substr(line, length(u) + 1)
-    comment = ""
-    if (match(rest, /#/)) comment = substr(rest, RSTART)
-    sub(/[ \t]+$/, "", comment)
-    out = u
-    if (insert != "") out = out " " insert
-    if (comment != "") out = out " " comment
-    print out
-  }
-' phase=dest "$dest_for_read" phase=source "$source_file")
-
-if [ -z "$new_lines" ]; then
-  count=0
-else
-  count=$(printf '%s\n' "$new_lines" | wc -l | tr -d ' ')
-fi
-
-if [ "$dry_run" -eq 1 ]; then
-  [ "$count" -gt 0 ] && printf '%s\n' "$new_lines"
-  echo "dry run: would append $count line(s) to $dest_file" >&2
-  exit 0
-fi
-
-if [ "$count" -gt 0 ]; then
-  # Make sure the existing file ends with a newline before appending.
-  if [ -z "${dest_missing:-}" ] && [ -s "$dest_file" ] \
-     && [ "$(tail -c 1 "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
-    printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
+  [ -f "$source_file" ] || die "source file not found: $source_file" 1
+  [ -r "$source_file" ] || die "source file not readable: $source_file" 1
+  if [ -e "$dest_file" ] && [ ! -f "$dest_file" ]; then
+    die "destination is not a regular file: $dest_file" 1
   fi
-  printf '%s\n' "$new_lines" >> "$dest_file" || die "cannot write $dest_file" 1
-fi
-echo "appended $count line(s) to $dest_file" >&2
+
+  if [ -n "$profile" ]; then
+    # Locate the env file.
+    if [ -z "$env_file" ] && [ -n "${SYD_ENV_FILE:-}" ]; then
+      env_file="$SYD_ENV_FILE"
+    fi
+    if [ -n "$env_file" ]; then
+      [ -f "$env_file" ] || die "env file not found: $env_file"
+    else
+      for candidate in \
+        "$(script_dir)/sync-youtube-downloads.env" \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/sync-youtube-downloads/sync-youtube-downloads.env"; do
+        if [ -f "$candidate" ]; then env_file="$candidate"; break; fi
+      done
+      [ -n "$env_file" ] || die "profile '$profile' given but no env file found (see --help)"
+    fi
+
+    key="PROFILE_$(printf '%s' "$profile" | tr 'a-z-' 'A-Z_')"
+    case "$key" in
+      *[!A-Z0-9_]*) die "invalid profile name: $profile" ;;
+    esac
+
+    # Last occurrence wins. Read literally: no sourcing, no quote handling.
+    found=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        "$key="*) profile_string="${line#*=}"; found=1 ;;
+        "export $key="*) profile_string="${line#*=}"; found=1 ;;
+      esac
+    done < "$env_file"
+
+    if [ "$found" -ne 1 ]; then
+      available=$(sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' "$env_file" \
+        | tr 'A-Z_' 'a-z-' | sort -u | paste -sd ' ' -)
+      die "unknown profile '$profile' (no $key in $env_file). Available: ${available:-none}"
+    fi
+    [ -n "$profile_string" ] || die "$key is empty in $env_file"
+  fi
+
+  [ -e "$dest_file" ] || dest_missing=1
+  dest_for_read="$dest_file"
+  [ -e "$dest_file" ] || dest_for_read=/dev/null
+
+  # Build the lines to append. The profile string goes through ENVIRON, not -v,
+  # so awk doesn't interpret backslashes in it.
+  new_lines=$(SYD_PROFILE_STRING="$profile_string" awk '
+    function url_key(u) { sub(/\/+$/, "", u); return u }
+    function first_url(line,   f) {
+      sub(/^[ \t]*-[ \t]+/, "", line)
+      sub(/^[ \t]+/, "", line)
+      split(line, f, /[ \t]+/)
+      return (f[1] ~ /^https?:\/\//) ? f[1] : ""
+    }
+    BEGIN { insert = ENVIRON["SYD_PROFILE_STRING"] }
+    phase == "dest" {                           # destination: collect URLs
+      sub(/\r$/, "")
+      u = first_url($0)
+      if (u != "") seen[url_key(u)] = 1
+      next
+    }
+    {                                            # source: emit new lines
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[ \t]*-[ \t]+/, "", line)
+      sub(/^[ \t]+/, "", line)
+      u = first_url(line)
+      if (u == "" || (url_key(u) in seen)) next
+      seen[url_key(u)] = 1
+      rest = substr(line, length(u) + 1)
+      comment = ""
+      if (match(rest, /#/)) comment = substr(rest, RSTART)
+      sub(/[ \t]+$/, "", comment)
+      out = u
+      if (insert != "") out = out " " insert
+      if (comment != "") out = out " " comment
+      print out
+    }
+  ' phase=dest "$(awk_file_operand "$dest_for_read")" \
+    phase=source "$(awk_file_operand "$source_file")")
+
+  if [ -z "$new_lines" ]; then
+    count=0
+  else
+    count=$(printf '%s\n' "$new_lines" | wc -l | tr -d ' ')
+  fi
+
+  if [ "$dry_run" -eq 1 ]; then
+    [ "$count" -gt 0 ] && printf '%s\n' "$new_lines"
+    echo "dry run: would append $count line(s) to $dest_file" >&2
+    exit 0
+  fi
+
+  if [ "$count" -gt 0 ]; then
+    # Make sure the existing file ends with a newline before appending.
+    if [ -z "$dest_missing" ] && [ -s "$dest_file" ] \
+       && [ "$(tail -c 1 "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
+      printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
+    fi
+    printf '%s\n' "$new_lines" >> "$dest_file" || die "cannot write $dest_file" 1
+  fi
+  echo "appended $count line(s) to $dest_file" >&2
+}
+
+main "$@"

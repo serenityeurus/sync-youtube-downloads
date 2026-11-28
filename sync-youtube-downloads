@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # sync-youtube-downloads: append channel lines from one list file to another,
-# skipping URLs the destination already has, optionally inserting a yt-dlp
-# option string (a "profile" from the env file) between URL and comment.
+# skipping URLs the destination already has. Each channel is written as a
+# "# name" line above the URL line, optionally followed by a yt-dlp option
+# string (a "profile" from the env file) and an --output template.
 set -euo pipefail
 
 ProgName=$(basename "$0")
@@ -11,15 +12,18 @@ usage() {
 Usage: $ProgName [options] SOURCE DESTINATION [PROFILE]
 
 Copy every channel line (URL plus optional "# comment") from SOURCE to the end
-of DESTINATION, unless DESTINATION already contains that URL.
+of DESTINATION, unless DESTINATION already contains that URL. Each channel is
+appended as a block: the comment on its own line, the URL line, a blank line.
+
+  # comment
+  URL <profile string> --output '<template>'
 
 If PROFILE is given (e.g. music-videos), the string stored in the env file
-under PROFILE_<NAME> (here PROFILE_MUSIC_VIDEOS) is inserted between the URL
-and the comment:
-
-  URL <profile string> # comment
-
-Without PROFILE nothing is inserted:  URL # comment
+under PROFILE_<NAME> (here PROFILE_MUSIC_VIDEOS) follows the URL. If the env
+file also has an output template for that profile and channel, it is appended
+as --output '<template>' (shell-quoted). Without PROFILE the URL line is just
+the URL. A channel without a comment gets no "# comment" line. Exactly one
+blank line separates existing content from the first new block.
 
 Arguments:
   SOURCE        File to read channel lines from (e.g. ~/notes/pages/musicians.md)
@@ -27,7 +31,7 @@ Arguments:
   PROFILE       Optional profile name. Dashes become underscores, case is ignored.
 
 Options:
-  -n, --dry-run        Print the lines that would be appended; change nothing
+  -n, --dry-run        Print the blocks that would be appended; change nothing
   -e, --env-file PATH  Env file to read (must exist)
   -h, --help           Show this help
 
@@ -37,18 +41,33 @@ Env file lookup (first match wins):
   3. sync-youtube-downloads.env next to this script (symlinks resolved)
   4. \${XDG_CONFIG_HOME:-~/.config}/sync-youtube-downloads/sync-youtube-downloads.env
 
-Env file syntax: PROFILE_<NAME>=<value>. The value is everything after the
-first '=', taken literally (no quote removal, no expansion), so it can hold
-both quote types. Blank lines and lines starting with '#' are ignored.
+Env file keys (an "export " prefix is allowed, the last occurrence wins):
+  PROFILE_<NAME>=<option string>         yt-dlp options for profile <NAME>
+  OUTPUT_<NAME>=<template>               default output template for <NAME>
+  OUTPUT_<NAME>@<channel-key>=<template> override for one channel
+<NAME> is the profile name mapping above (music-videos -> MUSIC_VIDEOS).
+<channel-key> is the last path segment of the channel URL without a trailing
+'/' (UCxxxx for .../channel/UCxxxx, @handle for .../@handle), matched
+case-sensitively. An override beats the default; an empty override turns the
+template off for that channel. No OUTPUT_ key for the profile means no
+--output. Values are everything after the first '=', taken literally (no
+quote removal, no expansion), so they can hold both quote types. Other lines
+are ignored.
 
 What counts as a channel line: the first word starts with http:// or https://
 (an optional "- " bullet is dropped). Headers, blank lines and notes are
-skipped. URLs are compared exactly, ignoring a trailing '/'.
+skipped, and so are "# name" lines in DESTINATION, so both the old
+"URL ... # name" layout and the block layout are recognized. URLs are
+compared exactly, ignoring a trailing '/'.
 
 Exit codes: 0 success, 1 file error, 2 usage or config error.
 
 Example:
+  # with OUTPUT_MUSIC_VIDEOS=/downloads/music-videos/%(uploader)s/%(title)s.%(ext)s
   $ProgName ~/notes/pages/musicians.md channels.txt music-videos
+  # appends:
+  #   # ODESZA
+  #   https://www.youtube.com/channel/UC... | --no-match-filters ... --output '/downloads/music-videos/%(uploader)s/%(title)s.%(ext)s'
   $ProgName --dry-run ~/notes/pages/youtubers.md channels.txt
 EOF
 }
@@ -82,7 +101,8 @@ awk_file_operand() {
 main() {
   local dry_run=0 env_file="" positional=()
   local source_file dest_file profile profile_string="" candidate key found line available
-  local dest_missing="" dest_for_read new_lines count
+  local output_key output_default="" output_overrides="" override_rest
+  local dest_missing="" dest_for_read new_blocks count last_line
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -134,13 +154,22 @@ main() {
       *[!A-Z0-9_]*) die "invalid profile name: $profile" ;;
     esac
 
+    output_key="OUTPUT_${key#PROFILE_}"
+
     # Last occurrence wins. Read literally: no sourcing, no quote handling.
+    # Overrides are collected as "channel-key<TAB>template" lines in file
+    # order; awk keeps the last one per channel key. A tab can't occur in a
+    # channel key that matches a URL, since URLs end at whitespace.
     found=0
     while IFS= read -r line || [ -n "$line" ]; do
       line="${line%$'\r'}"
+      line="${line#export }"
       case "$line" in
         "$key="*) profile_string="${line#*=}"; found=1 ;;
-        "export $key="*) profile_string="${line#*=}"; found=1 ;;
+        "$output_key="*) output_default="${line#*=}" ;;
+        "$output_key@"*=*)
+          override_rest="${line#"$output_key@"}"
+          output_overrides="$output_overrides${override_rest%%=*}"$'\t'"${override_rest#*=}"$'\n' ;;
       esac
     done < "$env_file"
 
@@ -156,24 +185,46 @@ main() {
   dest_for_read="$dest_file"
   [ -e "$dest_file" ] || dest_for_read=/dev/null
 
-  # Build the lines to append. The profile string goes through ENVIRON, not -v,
-  # so awk doesn't interpret backslashes in it.
-  new_lines=$(SYD_PROFILE_STRING="$profile_string" awk '
+  # Build the blocks to append. Strings go through ENVIRON, not -v, so awk
+  # doesn't interpret backslashes in them. A trailing "." keeps the final
+  # blank line from being stripped by command substitution.
+  new_blocks=$(SYD_PROFILE_STRING="$profile_string" \
+    SYD_OUTPUT_DEFAULT="$output_default" SYD_OUTPUT_OVERRIDES="$output_overrides" awk '
     function url_key(u) { sub(/\/+$/, "", u); return u }
+    function channel_key(u) { u = url_key(u); sub(/.*\//, "", u); return u }
     function first_url(line,   f) {
       sub(/^[ \t]*-[ \t]+/, "", line)
       sub(/^[ \t]+/, "", line)
       split(line, f, /[ \t]+/)
       return (f[1] ~ /^https?:\/\//) ? f[1] : ""
     }
-    BEGIN { insert = ENVIRON["SYD_PROFILE_STRING"] }
+    # Single-quote for a POSIX shell: each embedded quote becomes '\''.
+    # Built by hand because gsub replacement handling of "\\" and "&"
+    # differs between awk implementations.
+    function shell_quote(s,   out, i) {
+      out = ""
+      while ((i = index(s, "\047")) > 0) {
+        out = out substr(s, 1, i - 1) "\047\\\047\047"
+        s = substr(s, i + 1)
+      }
+      return "\047" out s "\047"
+    }
+    BEGIN {
+      insert = ENVIRON["SYD_PROFILE_STRING"]
+      output_default = ENVIRON["SYD_OUTPUT_DEFAULT"]
+      n = split(ENVIRON["SYD_OUTPUT_OVERRIDES"], pairs, "\n")
+      for (i = 1; i <= n; i++) {
+        tab = index(pairs[i], "\t")
+        if (tab > 0) override[substr(pairs[i], 1, tab - 1)] = substr(pairs[i], tab + 1)
+      }
+    }
     phase == "dest" {                           # destination: collect URLs
       sub(/\r$/, "")
       u = first_url($0)
       if (u != "") seen[url_key(u)] = 1
       next
     }
-    {                                            # source: emit new lines
+    {                                            # source: emit new blocks
       sub(/\r$/, "")
       line = $0
       sub(/^[ \t]*-[ \t]+/, "", line)
@@ -185,35 +236,47 @@ main() {
       comment = ""
       if (match(rest, /#/)) comment = substr(rest, RSTART)
       sub(/[ \t]+$/, "", comment)
+      if (comment ~ /^#[ \t]*$/) comment = ""   # a bare "#" is no name
       out = u
-      if (insert != "") out = out " " insert
-      if (comment != "") out = out " " comment
+      if (insert != "") {
+        out = out " " insert
+        ck = channel_key(u)
+        template = (ck in override) ? override[ck] : output_default
+        if (template != "") out = out " --output " shell_quote(template)
+      }
+      if (comment != "") print comment
       print out
+      print ""
     }
   ' phase=dest "$(awk_file_operand "$dest_for_read")" \
-    phase=source "$(awk_file_operand "$source_file")")
+    phase=source "$(awk_file_operand "$source_file")" && printf '.')
+  new_blocks="${new_blocks%.}"
 
-  if [ -z "$new_lines" ]; then
-    count=0
-  else
-    count=$(printf '%s\n' "$new_lines" | wc -l | tr -d ' ')
-  fi
+  # Each block has exactly one URL line; name lines start with "#".
+  count=$(printf '%s' "$new_blocks" | grep -cE '^https?://' || true)
 
   if [ "$dry_run" -eq 1 ]; then
-    [ "$count" -gt 0 ] && printf '%s\n' "$new_lines"
-    echo "dry run: would append $count line(s) to $dest_file" >&2
+    printf '%s' "$new_blocks"
+    echo "dry run: would append $count channel(s) to $dest_file" >&2
     exit 0
   fi
 
   if [ "$count" -gt 0 ]; then
-    # Make sure the existing file ends with a newline before appending.
-    if [ -z "$dest_missing" ] && [ -s "$dest_file" ] \
-       && [ "$(tail -c 1 "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
-      printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
+    if [ -z "$dest_missing" ] && [ -s "$dest_file" ]; then
+      # Make sure the existing file ends with a newline before appending.
+      if [ "$(tail -c 1 "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
+        printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
+      fi
+      # One blank line between existing content and the first new block,
+      # unless the file already ends with a blank (or whitespace-only) line.
+      last_line=$(tail -n 1 "$dest_file" | tr -d ' \t\r')
+      if [ -n "$last_line" ]; then
+        printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
+      fi
     fi
-    printf '%s\n' "$new_lines" >> "$dest_file" || die "cannot write $dest_file" 1
+    printf '%s' "$new_blocks" >> "$dest_file" || die "cannot write $dest_file" 1
   fi
-  echo "appended $count line(s) to $dest_file" >&2
+  echo "appended $count channel(s) to $dest_file" >&2
 }
 
 main "$@"

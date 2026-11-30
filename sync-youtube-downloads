@@ -224,6 +224,11 @@ main() {
       return "\047" out s "\047"
     }
     BEGIN {
+      # UTF-8 byte order mark. Compared with index/substr rather than a
+      # regex: a multibyte-aware awk (gawk in a UTF-8 locale) counts it as
+      # one character, a byte awk (BSD awk, mawk, LC_ALL=C) as three, and
+      # length(bom) follows whichever the running awk uses.
+      bom = "\357\273\277"
       insert = ENVIRON["SYD_PROFILE_STRING"]
       output_default = ENVIRON["SYD_OUTPUT_DEFAULT"]
       n = split(ENVIRON["SYD_OUTPUT_OVERRIDES"], pairs, "\n")
@@ -234,6 +239,10 @@ main() {
     }
     phase == "dest" {                           # destination: collect URLs
       sub(/\r$/, "")
+      # A BOM before the first line would make its URL unrecognised and the
+      # channel get appended again. Only the copy read here is stripped; the
+      # file itself is append-only, so its BOM bytes stay intact.
+      if (FNR == 1 && index($0, bom) == 1) $0 = substr($0, length(bom) + 1)
       u = first_url($0)
       if (u != "") seen[url_key(u)] = 1
       next

@@ -345,6 +345,34 @@ for StdinMode in piped open closed; do
   check "dest named - content (stdin $StdinMode)" "$(content "$TmpDir/dash-$StdinMode/-")" "$DashDestWant"
 done
 
+# --- Dest whose first line starts with a UTF-8 BOM (issue #11) --------------
+# Editors on Windows (and some sync tools) prefix the file with EF BB BF. The
+# URL on that line must still dedupe, and the BOM bytes must stay in place.
+# Run under a UTF-8 and the C locale: a multibyte-aware awk sees the BOM as
+# one character, a byte awk as three.
+mkdir "$TmpDir/bom"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/bom/src.md"
+for BomLocale in C C.UTF-8; do
+  for BomShape in url bullet; do
+    BomDest="$TmpDir/bom/$BomShape-$BomLocale.txt"
+    case "$BomShape" in
+      url) printf '\357\273\277https://y.com/c/1 # one\n' > "$BomDest" ;;
+      bullet) printf '\357\273\277- https://y.com/c/1 # one\n' > "$BomDest" ;;
+    esac
+    BomFirstLine=$(head -n 1 < "$BomDest"; printf .)
+    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
+    check "BOM dest ($BomShape, $BomLocale) first run exit" "$?" 0
+    check "BOM dest ($BomShape, $BomLocale) first run appends only the new URL" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
+    BomBefore=$(cksum < "$BomDest")
+    check "BOM dest ($BomShape, $BomLocale) second dry run prints nothing" "$(LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null; printf .)" "."
+    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
+    check "BOM dest ($BomShape, $BomLocale) second run exit" "$?" 0
+    check "BOM dest ($BomShape, $BomLocale) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+    check "BOM dest ($BomShape, $BomLocale) keeps BOM bytes" "$(head -c 3 < "$BomDest" | od -An -tx1 | tr -d ' \n')" "efbbbf"
+    check "BOM dest ($BomShape, $BomLocale) first line unchanged" "$(head -n 1 < "$BomDest"; printf .)" "$BomFirstLine"
+  done
+done
+
 # --- Dry run stdout equals the bytes a real run appends ----------------------
 # For each dest shape: copy it, dry-run against the original, real-run the
 # copy, and compare stdout with the bytes after the original length.

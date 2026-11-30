@@ -208,6 +208,8 @@ QLine=$(sed -n 2p "$TmpDir/q.txt")
 check "template with quote is shell-quoted" "$QLine" "$Ua --q --output '/d/it'\\''s here/%(title)s & \\n \$HOME.%(ext)s'"
 # Round-trip: the shell must read the quoted word back as the literal template.
 eval "set -- ${QLine#"$Ua --q "}"
+# The $HOME in the expected value is literal on purpose.
+# shellcheck disable=SC2016
 check "quoted template round-trips" "$2" '/d/it'"'"'s here/%(title)s & \n $HOME.%(ext)s'
 check "quoted template is one word" "$#" 2
 
@@ -235,6 +237,112 @@ https://y.com/c/1
 cp "$TmpDir/eq/src" "$TmpDir/eq/a=b"
 (cd "$TmpDir/eq" && "$ScriptPath" 'a=b' out.txt 2>/dev/null)
 check "source named a=b is read" "$(sed -n 2p "$TmpDir/eq/out.txt" 2>/dev/null)" "https://y.com/c/1"
+
+# Relative paths starting with "-" must not be read as options by any tool
+# (tail, sed, ...). Passed after "--" so the script's own parser accepts them.
+# The dest gets content without a trailing newline so both tail calls run.
+mkdir "$TmpDir/dash"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/dash/-src.md"
+printf 'https://y.com/c/0 # zero' > "$TmpDir/dash/-dest.txt"
+printf 'PROFILE_DASH=--dash\n' > "$TmpDir/dash/-dash.env"
+(cd "$TmpDir/dash" && "$ScriptPath" -- -src.md -dest.txt 2>/dev/null)
+check "dest named -dest.txt exit" "$?" 0
+check "dest named -dest.txt content" "$(content "$TmpDir/dash/-dest.txt")" "https://y.com/c/0 # zero
+
+# one
+https://y.com/c/1
+
+https://y.com/c/2
+
+."
+Before=$(cksum < "$TmpDir/dash/-dest.txt")
+(cd "$TmpDir/dash" && "$ScriptPath" -- -src.md -dest.txt 2>/dev/null)
+check "dest named -dest.txt second run exit" "$?" 0
+check "dest named -dest.txt second run appends nothing" "$(cksum < "$TmpDir/dash/-dest.txt")" "$Before"
+# An env file starting with "-" is read too, including the "Available:" list
+# on an unknown profile (sed on the env file).
+DashErr=$(cd "$TmpDir/dash" && "$ScriptPath" -e -dash.env -- -src.md -x.txt nope 2>&1 >/dev/null)
+check "env file named -dash.env lists profiles" "$(printf '%s' "$DashErr" | grep -c 'Available: dash$')" 1
+(cd "$TmpDir/dash" && "$ScriptPath" -e -dash.env -- -src.md -p.txt dash 2>/dev/null)
+check "env file named -dash.env profile used" "$(sed -n 2p "$TmpDir/dash/-p.txt")" "https://y.com/c/1 --dash"
+# A "-"-named dest that already ends in a newline: the separator logic must
+# read the file itself (tail exits early or misreads otherwise), giving
+# exactly one blank line before the first new block.
+printf 'https://y.com/c/0 # zero\n' > "$TmpDir/dash/-nl.txt"
+(cd "$TmpDir/dash" && "$ScriptPath" -- -src.md -nl.txt 2>/dev/null)
+check "dest named -nl.txt exit" "$?" 0
+check "dest named -nl.txt content" "$(content "$TmpDir/dash/-nl.txt")" "https://y.com/c/0 # zero
+
+# one
+https://y.com/c/1
+
+https://y.com/c/2
+
+."
+
+# A dest named exactly "-". GNU tail reads "-" as stdin even after "--", so
+# the script must open it by redirection. Each run is time-limited: reading
+# stdin instead of the file would hang while stdin stays open. Stdin is fed
+# a final blank line, the opposite of the real dest, so reading the wrong
+# input also changes the separator.
+# Run "$@" with a time limit in seconds, keeping the caller's stdin. Exit 124
+# (timeout) or 142 (perl SIGALRM) means the limit was hit.
+run_limited() {
+  local limit=$1; shift
+  if command -v timeout >/dev/null; then timeout "$limit" "$@"
+  elif command -v perl >/dev/null; then perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' "$limit" "$@"
+  else "$@"
+  fi
+}
+DashDestWant="https://y.com/c/0 # zero
+
+# one
+https://y.com/c/1
+
+https://y.com/c/2
+
+."
+for StdinMode in piped open closed; do
+  mkdir "$TmpDir/dash-$StdinMode"
+  cp "$TmpDir/dash/-src.md" "$TmpDir/dash-$StdinMode/src.md"
+  printf 'https://y.com/c/0 # zero' > "$TmpDir/dash-$StdinMode/-"
+  DryOut=$(cd "$TmpDir/dash-$StdinMode" && printf 'junk\n\n' | run_limited 10 "$ScriptPath" -n -- src.md - 2>/dev/null; printf .)
+  check "dest named - dry run (stdin $StdinMode)" "$DryOut" "${DashDestWant#https://y.com/c/0 # zero}"
+  case "$StdinMode" in
+    piped) # stdin has data and reaches EOF
+      (cd "$TmpDir/dash-$StdinMode" && printf 'junk\n\n' | run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null) ;;
+    open) # stdin is a pipe that stays open past the limit
+      (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null < <(exec sleep 20 2>/dev/null)) ;;
+    closed)
+      (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null <&-) ;;
+  esac
+  check "dest named - exit (stdin $StdinMode)" "$?" 0
+  check "dest named - content (stdin $StdinMode)" "$(content "$TmpDir/dash-$StdinMode/-")" "$DashDestWant"
+done
+
+# --- Dry run stdout equals the bytes a real run appends ----------------------
+# For each dest shape: copy it, dry-run against the original, real-run the
+# copy, and compare stdout with the bytes after the original length.
+mkdir "$TmpDir/dry"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/dry/src.md"
+: > "$TmpDir/dry/empty.txt"
+printf 'https://z.com/c/z # Zed\n' > "$TmpDir/dry/nonempty.txt"
+printf 'https://z.com/c/z # Zed' > "$TmpDir/dry/no-newline.txt"
+printf '# Zed\nhttps://z.com/c/z\n\n' > "$TmpDir/dry/blank-end.txt"
+printf 'https://z.com/c/z\n  ' > "$TmpDir/dry/ws-no-newline.txt"
+for Shape in missing empty nonempty no-newline blank-end ws-no-newline; do
+  Orig="$TmpDir/dry/$Shape.txt"; Real="$TmpDir/dry/$Shape.real"
+  OrigSum=absent; OrigSize=0
+  if [ -e "$Orig" ]; then cp "$Orig" "$Real"; OrigSize=$(wc -c < "$Orig"); OrigSum=$(cksum < "$Orig"); fi
+  DryOut=$("$ScriptPath" -n "$TmpDir/dry/src.md" "$Orig" 2>/dev/null; printf .)
+  "$ScriptPath" "$TmpDir/dry/src.md" "$Real" 2>/dev/null
+  Appended=$(tail -c "+$((OrigSize + 1))" -- "$Real"; printf .)
+  check "dry run equals appended bytes ($Shape dest)" "$DryOut" "$Appended"
+  check "dry run leaves $Shape dest unchanged" "$([ -e "$Orig" ] && cksum < "$Orig" || echo absent)" "$OrigSum"
+done
+# Spot-check the separator itself, not just dry/real agreement.
+check "dry run prints separator for non-empty dest" "$("$ScriptPath" -n "$TmpDir/dry/src.md" "$TmpDir/dry/nonempty.txt" 2>/dev/null | head -c 1 | od -An -c | tr -d ' ')" '\n'
+check "dry run no separator for blank-ending dest" "$("$ScriptPath" -n "$TmpDir/dry/src.md" "$TmpDir/dry/blank-end.txt" 2>/dev/null | head -n 1)" "# one"
 
 echo "passed $PassCount, failed $FailCount"
 [ "$FailCount" -eq 0 ]

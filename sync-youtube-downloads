@@ -5,7 +5,14 @@
 # string (a "profile" from the env file) and an --output template.
 set -euo pipefail
 
-ProgName=$(basename "$0")
+# File operands: every command that takes a user-supplied path as an operand
+# gets "--" (or reads it via redirection), so a path starting with "-" is
+# never parsed as an option. GNU tools permute arguments, so even an operand
+# after the first non-option can be taken as an option on Linux. BSD sed
+# rejects "--", hence the redirection for sed. GNU tail reads a file named
+# "-" as stdin even after "--", hence the redirection for tail. awk gets
+# awk_file_operand.
+ProgName=$(basename -- "$0")
 
 usage() {
   cat <<EOF
@@ -31,7 +38,8 @@ Arguments:
   PROFILE       Optional profile name. Dashes become underscores, case is ignored.
 
 Options:
-  -n, --dry-run        Print the blocks that would be appended; change nothing
+  -n, --dry-run        Print exactly what would be appended (separator included);
+                       change nothing
   -e, --env-file PATH  Env file to read (must exist)
   -h, --help           Show this help
 
@@ -78,13 +86,13 @@ die() { echo "$ProgName: error: $1" >&2; exit "${2:-2}"; }
 script_dir() {
   local path="$0" link
   while [ -L "$path" ]; do
-    link=$(readlink "$path")
+    link=$(readlink -- "$path")
     case "$link" in
       /*) path="$link" ;;
-      *) path="$(dirname "$path")/$link" ;;
+      *) path="$(dirname -- "$path")/$link" ;;
     esac
   done
-  cd "$(dirname "$path")" && pwd
+  cd -- "$(dirname -- "$path")" && pwd
 }
 
 # Print a path that awk will always open as a file. awk reads an operand of
@@ -102,7 +110,7 @@ main() {
   local dry_run=0 env_file="" positional=()
   local source_file dest_file profile profile_string="" candidate key found line available
   local output_key output_default="" output_overrides="" override_rest
-  local dest_missing="" dest_for_read new_blocks count last_line
+  local dest_missing="" dest_for_read new_blocks count last_line separator=""
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -174,7 +182,7 @@ main() {
     done < "$env_file"
 
     if [ "$found" -ne 1 ]; then
-      available=$(sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' "$env_file" \
+      available=$(sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' < "$env_file" \
         | tr 'A-Z_' 'a-z-' | sort -u | paste -sd ' ' -)
       die "unknown profile '$profile' (no $key in $env_file). Available: ${available:-none}"
     fi
@@ -255,26 +263,31 @@ main() {
   # Each block has exactly one URL line; name lines start with "#".
   count=$(printf '%s' "$new_blocks" | grep -cE '^https?://' || true)
 
+  # Work out the bytes that go before the first new block, without touching
+  # the file, so --dry-run can print exactly what a real run appends.
+  if [ "$count" -gt 0 ] && [ -z "$dest_missing" ] && [ -s "$dest_file" ]; then
+    # Make sure the existing content ends with a newline.
+    if [ "$(tail -c 1 < "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
+      separator=$'\n'
+    fi
+    # One blank line between existing content and the first new block,
+    # unless the file already ends with a blank (or whitespace-only) line.
+    # tail -n 1 returns the final line whether or not it ends in a newline,
+    # so this reads the same line the newline fix above completes.
+    last_line=$(tail -n 1 < "$dest_file" | tr -d ' \t\r')
+    if [ -n "$last_line" ]; then
+      separator="$separator"$'\n'
+    fi
+  fi
+
   if [ "$dry_run" -eq 1 ]; then
-    printf '%s' "$new_blocks"
+    printf '%s%s' "$separator" "$new_blocks"
     echo "dry run: would append $count channel(s) to $dest_file" >&2
     exit 0
   fi
 
   if [ "$count" -gt 0 ]; then
-    if [ -z "$dest_missing" ] && [ -s "$dest_file" ]; then
-      # Make sure the existing file ends with a newline before appending.
-      if [ "$(tail -c 1 "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
-        printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
-      fi
-      # One blank line between existing content and the first new block,
-      # unless the file already ends with a blank (or whitespace-only) line.
-      last_line=$(tail -n 1 "$dest_file" | tr -d ' \t\r')
-      if [ -n "$last_line" ]; then
-        printf '\n' >> "$dest_file" || die "cannot write $dest_file" 1
-      fi
-    fi
-    printf '%s' "$new_blocks" >> "$dest_file" || die "cannot write $dest_file" 1
+    printf '%s%s' "$separator" "$new_blocks" >> "$dest_file" || die "cannot write $dest_file" 1
   fi
   echo "appended $count channel(s) to $dest_file" >&2
 }

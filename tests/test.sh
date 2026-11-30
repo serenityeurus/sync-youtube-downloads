@@ -224,6 +224,31 @@ check "--help has example" "$("$ScriptPath" --help | grep -c '^Example')" 1
 check "--help documents OUTPUT_" "$("$ScriptPath" --help | grep -c 'OUTPUT_<NAME>@<channel-key>')" 1
 check "test --help has example" "$("$Root/tests/test.sh" --help | grep -c '^Example')" 1
 
+# A dest that exists but can't be read (chmod 000, or write-only 200) fails
+# up front through die: exit 1, one clear message, no awk error, file
+# unchanged. Both modes are checked in real and dry-run mode. Root bypasses
+# read permission, so the case is skipped there.
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip: unreadable dest tests (running as root, chmod doesn't block reads)"
+else
+  mkdir "$TmpDir/unreadable"
+  printf 'https://y.com/c/1 # one\n' > "$TmpDir/unreadable/src.md"
+  for Mode in 000 200; do
+    for RunMode in real dry; do
+      Dest="$TmpDir/unreadable/dest-$Mode-$RunMode.txt"
+      printf 'https://z.com/c/z # Zed\n' > "$Dest"
+      DestBefore=$(cksum < "$Dest")
+      chmod "$Mode" "$Dest"
+      DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
+      UnreadableOut=$("$ScriptPath" ${DryFlag[@]+"${DryFlag[@]}"} "$TmpDir/unreadable/src.md" "$Dest" 2>"$TmpDir/unreadable/err"; printf 'exit=%s' "$?")
+      chmod 600 "$Dest"
+      check "unreadable dest ($Mode, $RunMode) exit" "$UnreadableOut" "exit=1"
+      check "unreadable dest ($Mode, $RunMode) message" "$(cat "$TmpDir/unreadable/err")" "sync-youtube-downloads: error: destination file not readable: $Dest"
+      check "unreadable dest ($Mode, $RunMode) unchanged" "$(cksum < "$Dest")" "$DestBefore"
+    done
+  done
+fi
+
 # Relative paths that look like awk assignments (name=value) must be read as
 # files. Run from inside the tmp dir so the operands stay relative.
 mkdir "$TmpDir/eq"

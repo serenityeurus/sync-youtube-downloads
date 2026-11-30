@@ -140,6 +140,12 @@ main() {
   if [ -e "$dest_file" ] && [ ! -f "$dest_file" ]; then
     die "destination is not a regular file: $dest_file" 1
   fi
+  # An existing dest is read (awk dedup, tail separator) in both real and
+  # dry-run mode, so an unreadable one (e.g. chmod 000, or write-only 200)
+  # must fail here rather than as a raw awk error with exit 2.
+  if [ -e "$dest_file" ] && [ ! -r "$dest_file" ]; then
+    die "destination file not readable: $dest_file" 1
+  fi
 
   if [ -n "$profile" ]; then
     # Locate the env file.

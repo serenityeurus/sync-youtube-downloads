@@ -23,7 +23,23 @@ EOF
 fi
 Root=$(cd "$(dirname "$0")/.." && pwd)
 ScriptPath="$Root/sync-youtube-downloads"
-TmpDir=$(mktemp -d); trap 'rm -rf "$TmpDir"' EXIT
+TmpDir=$(mktemp -d)
+# PID of the background process that holds stdin open in the "open" stdin
+# case below. Stopped and reaped by stop_stdin_holder, and again on any exit
+# (including failures and INT/TERM) so no stray sleep outlives the suite.
+# SIGKILL, not SIGTERM: until a reader opens the FIFO the holder is still a
+# forked bash blocked in open(), with this script's TERM trap inherited, so
+# it would catch SIGTERM, keep blocking, and the wait below would hang.
+StdinHolderPid=
+stop_stdin_holder() {
+  if [ -n "$StdinHolderPid" ]; then
+    kill -KILL "$StdinHolderPid" 2>/dev/null
+    wait "$StdinHolderPid" 2>/dev/null
+    StdinHolderPid=
+  fi
+}
+trap 'stop_stdin_holder; rm -rf "$TmpDir"' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM
 PassCount=0; FailCount=0
 check() { if [ "$2" = "$3" ]; then PassCount=$((PassCount+1)); else FailCount=$((FailCount+1)); printf 'FAIL: %s\n  want: %s\n  got:  %s\n' "$1" "$3" "$2"; fi; }
 # Print a file followed by "." so command substitution keeps trailing newlines.
@@ -336,12 +352,24 @@ for StdinMode in piped open closed; do
   case "$StdinMode" in
     piped) # stdin has data and reaches EOF
       (cd "$TmpDir/dash-$StdinMode" && printf 'junk\n\n' | run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null) ;;
-    open) # stdin is a pipe that stays open past the limit
-      (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null < <(exec sleep 20 2>/dev/null)) ;;
+    open) # stdin is a pipe that stays open past the limit. The writer is
+      # a tracked background sleep on a FIFO, not a process substitution:
+      # bash 3.2 (macOS) doesn't expose a process substitution's PID, so it
+      # could not be stopped and would linger for 20 s after the check.
+      mkfifo "$TmpDir/open-stdin.fifo"
+      sleep 20 > "$TmpDir/open-stdin.fifo" 2>/dev/null &
+      StdinHolderPid=$!
+      (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null < "$TmpDir/open-stdin.fifo") ;;
     closed)
       (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null <&-) ;;
   esac
-  check "dest named - exit (stdin $StdinMode)" "$?" 0
+  RunExit=$?
+  if [ "$StdinMode" = open ]; then
+    HeldPid=$StdinHolderPid
+    stop_stdin_holder
+    check "dest named - stdin holder stopped (stdin open)" "$(kill -0 "$HeldPid" 2>/dev/null && echo running || echo stopped)" stopped
+  fi
+  check "dest named - exit (stdin $StdinMode)" "$RunExit" 0
   check "dest named - content (stdin $StdinMode)" "$(content "$TmpDir/dash-$StdinMode/-")" "$DashDestWant"
 done
 

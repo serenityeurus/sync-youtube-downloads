@@ -14,7 +14,13 @@ touched.
 Prints one FAIL block per failed check, then "passed N, failed M".
 Exit codes: 0 all checks passed, 1 at least one check failed.
 
-Environment: none read. SYD_ENV_FILE is set for the script under test.
+Environment:
+  TMPDIR   where mktemp creates the case directory (default /tmp). When the
+           suite runs as root (or can otherwise read mode-000 files), the
+           unreadable-destination cases run the script as the user nobody
+           via setpriv, runuser or sudo -n, so nobody must be able to reach
+           that directory; if not, those cases are skipped with the reason.
+  SYD_ENV_FILE is set (not read) for the script under test.
 
 Example:
   tests/test.sh        # or: make test (make ci also runs lint)
@@ -242,21 +248,94 @@ check "test --help has example" "$("$Root/tests/test.sh" --help | grep -c '^Exam
 
 # A dest that exists but can't be read (chmod 000, or write-only 200) fails
 # up front through die: exit 1, one clear message, no awk error, file
-# unchanged. Both modes are checked in real and dry-run mode. Root bypasses
-# read permission, so the case is skipped there.
-if [ "$(id -u)" -eq 0 ]; then
-  echo "skip: unreadable dest tests (running as root, chmod doesn't block reads)"
+# unchanged. Both modes are checked in real and dry-run mode.
+#
+# The case only means something for a process that file modes actually stop.
+# Root, and a non-root process with CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH,
+# read a mode-000 file anyway (CI runs as root in node:22-bookworm). So the
+# decision tests the effect, not `id -u`: if this process can read a mode-000
+# file, the script runs as the unprivileged user "nobody" instead, through
+# the first of setpriv, runuser or sudo -n that works here and really can't
+# read the file. With no working route, they are skipped with the reason.
+# Under fakeroot (`id -u` says 0) chmod itself is faked and the real file
+# stays readable, and so are setuid calls, so the probe sees a readable file
+# and no route: that is a skip, not a failure.
+# The setup, chmod and checks stay in this process; only the script runs as
+# nobody, from a copy, since the checkout's directories need not be
+# traversable by nobody (the copy is the same bytes, and these cases pass no
+# profile, so the script's own directory isn't used).
+UnreadableDir="$TmpDir/unreadable"
+mkdir "$UnreadableDir"
+printf 'https://y.com/c/1 # one\n' > "$UnreadableDir/src.md"
+printf 'probe\n' > "$UnreadableDir/probe"
+chmod 000 "$UnreadableDir/probe"
+# Succeed if the command prefix in "$@" (none: this process) can read the
+# mode-000 probe, by the script's own check (bash's -r) or by actually
+# opening it. The $1 is expanded by the inner bash, so the quotes are single.
+# shellcheck disable=SC2016
+probe_readable() {
+  ${1+"$@"} bash -c '[ -r "$1" ] || cat -- "$1" >/dev/null 2>&1' bash "$UnreadableDir/probe" 2>/dev/null
+}
+AsUser=(); UnreadableScript="$ScriptPath"; UnreadableSkip=
+if probe_readable; then
+  if NobodyUid=$(id -u nobody 2>/dev/null) && NobodyGid=$(id -g nobody 2>/dev/null); then
+    # Let nobody reach the case files: traverse the tmp dir, read the dir,
+    # the source and the script copy. The dests get their modes per case.
+    chmod 711 "$TmpDir"; chmod 755 "$UnreadableDir"; chmod 644 "$UnreadableDir/src.md"
+    cp "$ScriptPath" "$UnreadableDir/sync-youtube-downloads"
+    chmod 755 "$UnreadableDir/sync-youtube-downloads"
+    RouteRanButCantReach=
+    for Runner in setpriv runuser sudo; do
+      command -v "$Runner" >/dev/null || continue
+      case "$Runner" in
+        setpriv) AsUser=(setpriv "--reuid=$NobodyUid" "--regid=$NobodyGid" --clear-groups --) ;;
+        runuser) AsUser=(runuser -u nobody --) ;;
+        sudo) AsUser=(sudo -n -u nobody --) ;;
+      esac
+      # Positive control first: a route only counts if nobody can reach
+      # the source and the script copy. Otherwise "can't read the probe"
+      # would also be true when nobody can't traverse the tmp dir at all
+      # (e.g. TMPDIR under /root), and every case would fail for that
+      # reason instead of the mode under test.
+      if "${AsUser[@]}" true 2>/dev/null; then
+        if "${AsUser[@]}" test -r "$UnreadableDir/src.md" 2>/dev/null \
+          && "${AsUser[@]}" test -x "$UnreadableDir/sync-youtube-downloads" 2>/dev/null; then
+          if ! probe_readable "${AsUser[@]}"; then
+            UnreadableScript="$UnreadableDir/sync-youtube-downloads"
+            echo "note: unreadable dest tests run as nobody via $Runner (this process can read mode-000 files)"
+            break
+          fi
+        else
+          RouteRanButCantReach=$Runner
+        fi
+      fi
+      AsUser=()
+    done
+    if [ ${#AsUser[@]} -eq 0 ]; then
+      if [ -n "$RouteRanButCantReach" ]; then
+        UnreadableSkip="nobody (via $RouteRanButCantReach) can't reach the case files under $TmpDir; set TMPDIR to a directory nobody can traverse"
+      else
+        UnreadableSkip="no working setpriv, runuser or sudo -n route to an unprivileged user"
+      fi
+    fi
+  else
+    UnreadableSkip="no 'nobody' user to run them as"
+  fi
+fi
+if [ -n "$UnreadableSkip" ]; then
+  echo "skip: unreadable dest tests (a mode-000 file is readable here, uid $(id -u); $UnreadableSkip)"
 else
-  mkdir "$TmpDir/unreadable"
-  printf 'https://y.com/c/1 # one\n' > "$TmpDir/unreadable/src.md"
   for Mode in 000 200; do
     for RunMode in real dry; do
       Dest="$TmpDir/unreadable/dest-$Mode-$RunMode.txt"
       printf 'https://z.com/c/z # Zed\n' > "$Dest"
       DestBefore=$(cksum < "$Dest")
+      # On the nobody route, nobody must own dest, or mode 200 (write-only)
+      # leaves nobody with no access at all and the case is a copy of 000.
+      [ ${#AsUser[@]} -eq 0 ] || chown "$NobodyUid:$NobodyGid" "$Dest"
       chmod "$Mode" "$Dest"
       DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
-      UnreadableOut=$("$ScriptPath" ${DryFlag[@]+"${DryFlag[@]}"} "$TmpDir/unreadable/src.md" "$Dest" 2>"$TmpDir/unreadable/err"; printf 'exit=%s' "$?")
+      UnreadableOut=$(${AsUser[@]+"${AsUser[@]}"} "$UnreadableScript" ${DryFlag[@]+"${DryFlag[@]}"} "$TmpDir/unreadable/src.md" "$Dest" 2>"$TmpDir/unreadable/err"; printf 'exit=%s' "$?")
       chmod 600 "$Dest"
       check "unreadable dest ($Mode, $RunMode) exit" "$UnreadableOut" "exit=1"
       check "unreadable dest ($Mode, $RunMode) message" "$(cat "$TmpDir/unreadable/err")" "sync-youtube-downloads: error: destination file not readable: $Dest"

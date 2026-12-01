@@ -593,6 +593,59 @@ done
 printf 'https://y.com/c/1\n\357\273\277https://y.com/c/2\n' > "$TmpDir/bom-src/mid.md"
 check "BOM source mid-file not stripped" "$("$ScriptPath" -n "$TmpDir/bom-src/mid.md" "$TmpDir/bom-src/mid.txt" 2>/dev/null; printf .)" $'https://y.com/c/1\n\n.'
 
+# --- Dest with invalid UTF-8 bytes (issue #19) -------------------------------
+# A Latin-1 "é" (\351) or a truncated sequence (\303 alone) is not valid
+# UTF-8. In a UTF-8 locale BSD awk aborted with "towc: multibyte conversion
+# failure" (exit 2) and macOS tr stopped at the byte with "Illegal byte
+# sequence". The dest must still be deduped and appended to, in both
+# locales, with nothing but the script's own message on stderr, and every
+# byte before the append left as it was. Shapes:
+#   comment  URL line to dedupe, invalid byte in its name
+#   bom      the same after a BOM, so the BOM strip runs on that line
+#   ws-end   last line is whitespace plus an invalid byte and has no newline:
+#            it is not blank, so a newline and a blank line are added
+#   mixed    invalid bytes on a non-URL line before the URL line
+mkdir "$TmpDir/badutf8"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/badutf8/src.md"
+for BadLocale in C C.UTF-8; do
+  for BadShape in comment bom ws-end mixed; do
+    BadDest="$TmpDir/badutf8/$BadShape-$BadLocale.txt"
+    BadAppend=$'\n# one\nhttps://y.com/c/1\n\nhttps://y.com/c/2\n\n'
+    case "$BadShape" in
+      comment) printf 'https://y.com/c/1 # caf\351\n' > "$BadDest"; BadAppend=$'\nhttps://y.com/c/2\n\n' ;;
+      bom) printf '\357\273\277https://y.com/c/1 caf\351 \303\n' > "$BadDest"; BadAppend=$'\nhttps://y.com/c/2\n\n' ;;
+      ws-end) printf 'https://y.com/c/1\n \351 ' > "$BadDest"; BadAppend=$'\n\nhttps://y.com/c/2\n\n' ;;
+      mixed) printf '# \377\376 notes \351\nhttps://z.com/c/z # \303\n' > "$BadDest" ;;
+    esac
+    BadSum=$(cksum < "$BadDest"); BadSize=$(wc -c < "$BadDest")
+    BadDry=$(LC_ALL=$BadLocale "$ScriptPath" -n "$TmpDir/badutf8/src.md" "$BadDest" 2>"$TmpDir/badutf8/err"; printf 'exit=%s.' "$?")
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) dry run prints the append" "$BadDry" "${BadAppend}exit=0."
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) dry run leaves dest unchanged" "$(cksum < "$BadDest")" "$BadSum"
+    LC_ALL=$BadLocale "$ScriptPath" "$TmpDir/badutf8/src.md" "$BadDest" 2>"$TmpDir/badutf8/err"
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) exit" "$?" 0
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) stderr" "$(cat "$TmpDir/badutf8/err")" "appended $(printf '%s' "$BadAppend" | grep -cE '^https?://') channel(s) to $BadDest"
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) bytes before the append unchanged" "$(head -c "$BadSize" < "$BadDest" | cksum)" "$BadSum"
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) appended bytes" "$(tail -c "+$((BadSize + 1))" < "$BadDest"; printf .)" "$BadAppend."
+    BadBefore=$(cksum < "$BadDest")
+    LC_ALL=$BadLocale "$ScriptPath" "$TmpDir/badutf8/src.md" "$BadDest" 2>/dev/null
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) second run exit" "$?" 0
+    check "invalid UTF-8 dest ($BadShape, $BadLocale) second run appends nothing" "$(cksum < "$BadDest")" "$BadBefore"
+  done
+done
+
+# --- Source with a BOM and invalid UTF-8 on line 1 (issue #31) --------------
+# gawk in a UTF-8 locale rewrote the invalid bytes on the BOM-stripped line
+# to U+FFFD (EF BF BD); BSD awk aborted. Copied names keep their raw bytes.
+for BadLocale in C C.UTF-8; do
+  BadSrc="$TmpDir/badutf8/bom-src-$BadLocale.md"
+  BadDest="$TmpDir/badutf8/bom-src-$BadLocale.txt"
+  printf '\357\273\277https://y.com/c/1 # caf\351\nhttps://y.com/c/2 # \303x\n' > "$BadSrc"
+  LC_ALL=$BadLocale "$ScriptPath" "$BadSrc" "$BadDest" 2>"$TmpDir/badutf8/err"
+  check "BOM + invalid UTF-8 source ($BadLocale) exit" "$?" 0
+  check "BOM + invalid UTF-8 source ($BadLocale) stderr" "$(cat "$TmpDir/badutf8/err")" "appended 2 channel(s) to $BadDest"
+  check "BOM + invalid UTF-8 source ($BadLocale) raw bytes copied" "$(od -An -tx1 2>/dev/null < "$BadDest" | tr -d ' \n')" "$(printf '# caf\351\nhttps://y.com/c/1\n\n# \303x\nhttps://y.com/c/2\n\n' | od -An -tx1 | tr -d ' \n')"
+done
+
 # --- Dry run stdout equals the bytes a real run appends ----------------------
 # For each dest shape: copy it, dry-run against the original, real-run the
 # copy, and compare stdout with the bytes after the original length.

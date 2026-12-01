@@ -229,7 +229,14 @@ main() {
   # Build the blocks to append. Strings go through ENVIRON, not -v, so awk
   # doesn't interpret backslashes in them. A trailing "." keeps the final
   # blank line from being stripped by command substitution.
-  new_blocks=$(SYD_PROFILE_STRING="$profile_string" \
+  #
+  # awk runs under LC_ALL=C, whatever the caller's locale: the files are
+  # handled as bytes. In a UTF-8 locale an invalid byte (a Latin-1 "é", a
+  # truncated sequence) makes BSD awk abort with "towc: multibyte conversion
+  # failure" (exit 2), and makes gawk's substr rewrite it to U+FFFD. Nothing
+  # here needs characters: URLs, "#", "-" and blanks are ASCII, and names
+  # are copied through unchanged.
+  new_blocks=$(LC_ALL=C SYD_PROFILE_STRING="$profile_string" \
     SYD_OUTPUT_DEFAULT="$output_default" SYD_OUTPUT_OVERRIDES="$output_overrides" awk '
     function url_key(u) { sub(/\/+$/, "", u); return u }
     function channel_key(u) { u = url_key(u); sub(/.*\//, "", u); return u }
@@ -251,10 +258,10 @@ main() {
       return "\047" out s "\047"
     }
     BEGIN {
-      # UTF-8 byte order mark. Compared with index/substr rather than a
-      # regex: a multibyte-aware awk (gawk in a UTF-8 locale) counts it as
-      # one character, a byte awk (BSD awk, mawk, LC_ALL=C) as three, and
-      # length(bom) follows whichever the running awk uses.
+      # UTF-8 byte order mark, three bytes under LC_ALL=C. Compared with
+      # index/substr rather than a regex, and length(bom) is used rather
+      # than 3, so it would still work if awk ever ran multibyte-aware
+      # (gawk in a UTF-8 locale counts it as one character).
       bom = "\357\273\277"
       insert = ENVIRON["SYD_PROFILE_STRING"]
       output_default = ENVIRON["SYD_OUTPUT_DEFAULT"]
@@ -320,7 +327,10 @@ main() {
     # unless the file already ends with a blank (or whitespace-only) line.
     # tail -n 1 returns the final line whether or not it ends in a newline,
     # so this reads the same line the newline fix above completes.
-    last_line=$(tail -n 1 < "$dest_file" | tr -d ' \t\r')
+    # LC_ALL=C for the same reason as awk: macOS tr in a UTF-8 locale stops
+    # at an invalid byte with "Illegal byte sequence" and exits 1, which
+    # pipefail turns into a failed run.
+    last_line=$(tail -n 1 < "$dest_file" | LC_ALL=C tr -d ' \t\r')
     if [ -n "$last_line" ]; then
       separator="$separator"$'\n'
     fi

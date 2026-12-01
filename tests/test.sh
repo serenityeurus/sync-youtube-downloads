@@ -17,7 +17,8 @@ Exit codes: 0 all checks passed, 1 at least one check failed.
 Environment:
   TMPDIR   where mktemp creates the case directory (default /tmp). When the
            suite runs as root (or can otherwise read mode-000 files), the
-           unreadable-destination cases run the script as the user nobody
+           unreadable- and unwritable-destination cases run the script as
+           the user nobody
            via setpriv, runuser or sudo -n, so nobody must be able to reach
            that directory; if not, those cases are skipped with the reason.
   SYD_ENV_FILE is set (not read) for the script under test.
@@ -302,7 +303,7 @@ if probe_readable; then
           && "${AsUser[@]}" test -x "$UnreadableDir/sync-youtube-downloads" 2>/dev/null; then
           if ! probe_readable "${AsUser[@]}"; then
             UnreadableScript="$UnreadableDir/sync-youtube-downloads"
-            echo "note: unreadable dest tests run as nobody via $Runner (this process can read mode-000 files)"
+            echo "note: unreadable and unwritable dest tests run as nobody via $Runner (this process can read mode-000 files)"
             break
           fi
         else
@@ -323,7 +324,7 @@ if probe_readable; then
   fi
 fi
 if [ -n "$UnreadableSkip" ]; then
-  echo "skip: unreadable dest tests (a mode-000 file is readable here, uid $(id -u); $UnreadableSkip)"
+  echo "skip: unreadable and unwritable dest tests (a mode-000 file is readable here, uid $(id -u); $UnreadableSkip)"
 else
   for Mode in 000 200; do
     for RunMode in real dry; do
@@ -342,7 +343,81 @@ else
       check "unreadable dest ($Mode, $RunMode) unchanged" "$(cksum < "$Dest")" "$DestBefore"
     done
   done
+
+  # A dest that can't be written (issue #16) fails up front through die the
+  # same way: exit 1, "cannot write <path>", nothing on stdout (so a dry run
+  # never says "would append"), no raw shell "Permission denied", dest
+  # unchanged. Shapes:
+  #   file-400   existing, readable, read-only file. On the nobody route
+  #              nobody owns it, so only the write bit is missing.
+  #   dir-000    existing file inside a mode-000 directory: it can't even
+  #              be stat'ed, so the script sees it as missing.
+  #   newdir-555 missing dest in a directory that can't be written, so it
+  #              can't be created.
+  # Same route as above: whatever lets this process read a mode-000 file
+  # (root, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH) also lets it write a
+  # mode-400 file or search a mode-000 dir, and without either capability
+  # it can do neither. Each case dir is put back to 755 before the checks so
+  # the checks and the EXIT cleanup can reach it.
+  for Shape in file-400 dir-000 newdir-555; do
+    for RunMode in real dry; do
+      CaseDir="$UnreadableDir/$Shape-$RunMode"
+      Dest="$CaseDir/dest.txt"
+      mkdir "$CaseDir"; chmod 755 "$CaseDir"
+      DestBefore=absent
+      if [ "$Shape" != newdir-555 ]; then
+        printf 'https://z.com/c/z # Zed\n' > "$Dest"
+        DestBefore=$(cksum < "$Dest")
+      fi
+      case "$Shape" in
+        file-400)
+          [ ${#AsUser[@]} -eq 0 ] || chown "$NobodyUid:$NobodyGid" "$Dest"
+          chmod 400 "$Dest" ;;
+        dir-000) chmod 000 "$CaseDir" ;;
+        newdir-555) chmod 555 "$CaseDir" ;;
+      esac
+      DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
+      UnwritableOut=$(${AsUser[@]+"${AsUser[@]}"} "$UnreadableScript" ${DryFlag[@]+"${DryFlag[@]}"} "$UnreadableDir/src.md" "$Dest" 2>"$UnreadableDir/err"; printf 'exit=%s' "$?")
+      chmod 755 "$CaseDir"
+      [ -e "$Dest" ] && chmod 600 "$Dest"
+      check "unwritable dest ($Shape, $RunMode) exit, no stdout" "$UnwritableOut" "exit=1"
+      check "unwritable dest ($Shape, $RunMode) message" "$(cat "$UnreadableDir/err")" "sync-youtube-downloads: error: cannot write $Dest"
+      check "unwritable dest ($Shape, $RunMode) unchanged" "$([ -e "$Dest" ] && cksum < "$Dest" || echo absent)" "$DestBefore"
+    done
+  done
 fi
+
+# A dangling symlink dest (issue #16) is an error in real and dry-run mode,
+# never "would append": exit 1, nothing on stdout, the link untouched and its
+# target not created. Two targets: one in a missing directory (a real append
+# would fail), and one in an existing directory, where a plain ">>" would
+# follow the link and quietly create the target file. Needs no privilege
+# drop: neither case depends on file modes.
+mkdir "$TmpDir/dangling"
+printf 'https://y.com/c/1 # one\n' > "$TmpDir/dangling/src.md"
+for LinkShape in missing-dir existing-dir; do
+  for RunMode in real dry; do
+    Link="$TmpDir/dangling/$LinkShape-$RunMode.txt"
+    case "$LinkShape" in
+      missing-dir) LinkTarget="$TmpDir/dangling/nowhere/$RunMode.txt" ;;
+      existing-dir) LinkTarget="$TmpDir/dangling/target-$RunMode.txt" ;;
+    esac
+    ln -s "$LinkTarget" "$Link"
+    DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
+    DanglingOut=$("$ScriptPath" ${DryFlag[@]+"${DryFlag[@]}"} "$TmpDir/dangling/src.md" "$Link" 2>"$TmpDir/dangling/err"; printf 'exit=%s' "$?")
+    check "dangling symlink dest ($LinkShape, $RunMode) exit, no stdout" "$DanglingOut" "exit=1"
+    check "dangling symlink dest ($LinkShape, $RunMode) message" "$(cat "$TmpDir/dangling/err")" "sync-youtube-downloads: error: destination is a dangling symlink (target missing or unreachable): $Link"
+    check "dangling symlink dest ($LinkShape, $RunMode) target not created" "$([ -e "$LinkTarget" ] && echo created || echo absent)" absent
+    check "dangling symlink dest ($LinkShape, $RunMode) link unchanged" "$(readlink -- "$Link")" "$LinkTarget"
+  done
+done
+# A symlink to an existing regular file is still a valid dest.
+printf 'https://z.com/c/z # Zed\n' > "$TmpDir/dangling/real-target.txt"
+ln -s "$TmpDir/dangling/real-target.txt" "$TmpDir/dangling/good-link.txt"
+"$ScriptPath" "$TmpDir/dangling/src.md" "$TmpDir/dangling/good-link.txt" 2>/dev/null
+check "symlink to regular file dest exit" "$?" 0
+check "symlink to regular file dest appended through the link" "$(grep -c '^https://y.com/c/1$' "$TmpDir/dangling/real-target.txt")" 1
+check "symlink to regular file dest link kept" "$([ -L "$TmpDir/dangling/good-link.txt" ] && echo link || echo replaced)" link
 
 # Relative paths that look like awk assignments (name=value) must be read as
 # files. Run from inside the tmp dir so the operands stay relative.

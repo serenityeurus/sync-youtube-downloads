@@ -555,6 +555,44 @@ for BomLocale in C C.UTF-8; do
   done
 done
 
+# --- Source whose first line starts with a UTF-8 BOM (issue #18) ------------
+# Same BOM as above, on the source side: the URL on line 1 must still be
+# recognised, so that channel is synced exactly once, with its name, and the
+# BOM bytes are never copied into the destination. Both locales, as above.
+# The BOM on a non-URL header line ("header" shape) must not hide the URL on
+# the next line either. "both" has a BOM on source and dest line 1.
+mkdir "$TmpDir/bom-src"
+for BomLocale in C C.UTF-8; do
+  for BomShape in url bullet header both; do
+    BomSrc="$TmpDir/bom-src/$BomShape-$BomLocale.md"
+    BomDest="$TmpDir/bom-src/$BomShape-$BomLocale.txt"
+    case "$BomShape" in
+      url|both) printf '\357\273\277https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
+      bullet) printf '\357\273\277- https://y.com/c/1 # one\n- https://y.com/c/2\n' > "$BomSrc" ;;
+      header) printf '\357\273\277# Channels\nhttps://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
+    esac
+    BomWant=$'# one\nhttps://y.com/c/1\n\nhttps://y.com/c/2\n\n.'
+    if [ "$BomShape" = both ]; then
+      printf '\357\273\277https://z.com/c/z # Zed\n' > "$BomDest"
+      BomWant=$'\357\273\277https://z.com/c/z # Zed\n\n'"$BomWant"
+    fi
+    LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
+    check "BOM source ($BomShape, $BomLocale) first run exit" "$?" 0
+    check "BOM source ($BomShape, $BomLocale) first run syncs each channel once" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
+    check "BOM source ($BomShape, $BomLocale) first run content" "$(content "$BomDest")" "$BomWant"
+    check "BOM source ($BomShape, $BomLocale) BOM bytes copied" "$(LC_ALL=C grep -c $'\357\273\277' < "$BomDest")" "$([ "$BomShape" = both ] && echo 1 || echo 0)"
+    BomBefore=$(cksum < "$BomDest")
+    check "BOM source ($BomShape, $BomLocale) second dry run prints nothing" "$(LC_ALL=$BomLocale "$ScriptPath" -n "$BomSrc" "$BomDest" 2>/dev/null; printf .)" "."
+    LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
+    check "BOM source ($BomShape, $BomLocale) second run exit" "$?" 0
+    check "BOM source ($BomShape, $BomLocale) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+  done
+done
+# A BOM is only stripped at the very start of the file: one later in the
+# source (e.g. two files concatenated) still hides that line, as before.
+printf 'https://y.com/c/1\n\357\273\277https://y.com/c/2\n' > "$TmpDir/bom-src/mid.md"
+check "BOM source mid-file not stripped" "$("$ScriptPath" -n "$TmpDir/bom-src/mid.md" "$TmpDir/bom-src/mid.txt" 2>/dev/null; printf .)" $'https://y.com/c/1\n\n.'
+
 # --- Dry run stdout equals the bytes a real run appends ----------------------
 # For each dest shape: copy it, dry-run against the original, real-run the
 # copy, and compare stdout with the bytes after the original length.

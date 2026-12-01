@@ -276,6 +276,10 @@ main() {
     }
     {                                            # source: emit new blocks
       sub(/\r$/, "")
+      # Same BOM handling as for the destination: without it the first
+      # channel in a BOM-prefixed source is silently never synced. FNR
+      # restarts per file, so this is line 1 of the source, not of dest.
+      if (FNR == 1 && index($0, bom) == 1) $0 = substr($0, length(bom) + 1)
       line = $0
       sub(/^[ \t]*-[ \t]+/, "", line)
       sub(/^[ \t]+/, "", line)

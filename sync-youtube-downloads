@@ -36,7 +36,8 @@ Arguments:
   SOURCE        File to read channel lines from (e.g. ~/notes/pages/musicians.md)
   DESTINATION   File to append to. Created if missing. Must be writable (or
                 creatable) even when nothing new would be appended, and in
-                --dry-run too; a dangling symlink is an error.
+                --dry-run too; a dangling symlink is an error, and so is
+                an empty path or one ending in '/'.
   PROFILE       Optional profile name. Dashes become underscores, case is ignored.
 
 Options:
@@ -136,6 +137,19 @@ main() {
   source_file="${positional[0]}"
   dest_file="${positional[1]}"
   profile="${positional[2]:-}"
+
+  # An empty dest or one ending in "/" can never be a file to append to.
+  # The stat checks below can't see that: dirname of "" and of "newname/"
+  # is ".", which is writable, so a dry run used to report "would append"
+  # while the real ">>" failed. Rejected here, from the string alone, so
+  # both modes fail the same way before any file is checked or read.
+  # "dir/" for an existing directory lands here too (one message for every
+  # trailing-slash dest); "dir" without the slash still gets "not a
+  # regular file" below.
+  case "$dest_file" in
+    "") die "destination is empty" 1 ;;
+    */) die "destination ends with '/' (a directory, not a file): $dest_file" 1 ;;
+  esac
 
   [ -f "$source_file" ] || die "source file not found: $source_file" 1
   [ -r "$source_file" ] || die "source file not readable: $source_file" 1

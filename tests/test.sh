@@ -411,6 +411,39 @@ for LinkShape in missing-dir existing-dir; do
     check "dangling symlink dest ($LinkShape, $RunMode) link unchanged" "$(readlink -- "$Link")" "$LinkTarget"
   done
 done
+# An empty dest or one ending in "/" (issue #28) names a directory, not a
+# file, so it is rejected before anything is checked or read, in real and
+# dry-run mode alike: exit 1, one error line, nothing on stdout, nothing
+# created. Before the fix the dry run said "would append" (exit 0) for ""
+# and newname/ while the real run failed with "cannot write". Run from
+# inside the case dir so the relative operands resolve there.
+mkdir -p "$TmpDir/slash/dir"
+printf 'https://y.com/c/1 # one\n' > "$TmpDir/slash/src.md"
+for SlashShape in empty newname-slash dir-slash dir-double-slash; do
+  case "$SlashShape" in
+    empty) SlashDest=""; SlashMsg="destination is empty" ;;
+    newname-slash) SlashDest="newname/" ;;
+    dir-slash) SlashDest="dir/" ;;
+    dir-double-slash) SlashDest="dir//" ;;
+  esac
+  [ "$SlashShape" = empty ] || SlashMsg="destination ends with '/' (a directory, not a file): $SlashDest"
+  for RunMode in real dry; do
+    DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
+    SlashOut=$(cd "$TmpDir/slash" && "$ScriptPath" ${DryFlag[@]+"${DryFlag[@]}"} src.md "$SlashDest" 2>"$TmpDir/slash.err"; printf 'exit=%s' "$?")
+    check "slash/empty dest ($SlashShape, $RunMode) exit, no stdout" "$SlashOut" "exit=1"
+    check "slash/empty dest ($SlashShape, $RunMode) message" "$(cat "$TmpDir/slash.err")" "sync-youtube-downloads: error: $SlashMsg"
+  done
+done
+check "slash/empty dest creates nothing" "$(cd "$TmpDir/slash" && find . | LC_ALL=C sort | paste -sd ' ' -)" ". ./dir ./src.md"
+# Rejected even when the source is missing too: the dest shape is an
+# argument error, checked before any file is looked at.
+check "slash dest checked before source" "$(cd "$TmpDir/slash" && "$ScriptPath" -n missing.md newname/ 2>&1; printf 'exit=%s' "$?")" "sync-youtube-downloads: error: destination ends with '/' (a directory, not a file): newname/"$'\n'"exit=1"
+# A dest without the slash is unaffected: dir (existing directory) keeps its
+# own error, and dir/new.txt is a normal file path.
+check "dir dest without slash still not a regular file" "$(cd "$TmpDir/slash" && "$ScriptPath" -n src.md dir 2>&1 >/dev/null; printf 'exit=%s' "$?")" "sync-youtube-downloads: error: destination is not a regular file: dir"$'\n'"exit=1"
+(cd "$TmpDir/slash" && "$ScriptPath" src.md dir/new.txt 2>/dev/null)
+check "file inside dir is a valid dest" "$(sed -n 2p "$TmpDir/slash/dir/new.txt" 2>/dev/null)" "https://y.com/c/1"
+
 # A symlink to an existing regular file is still a valid dest.
 printf 'https://z.com/c/z # Zed\n' > "$TmpDir/dangling/real-target.txt"
 ln -s "$TmpDir/dangling/real-target.txt" "$TmpDir/dangling/good-link.txt"

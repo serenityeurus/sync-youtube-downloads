@@ -261,6 +261,13 @@ check "test --help has example" "$("$Root/tests/test.sh" --help | grep -c '^Exam
 # Under fakeroot (`id -u` says 0) chmod itself is faked and the real file
 # stays readable, and so are setuid calls, so the probe sees a readable file
 # and no route: that is a skip, not a failure.
+# The nobody route also needs this process to chown the dests to nobody (see
+# the 200 and file-400 cases). Root without CAP_CHOWN (e.g. docker run
+# --cap-drop CHOWN) can read mode-000 files but can't chown, and a dest left
+# owned by root turns the 200 case into a copy of 000, so a write-only
+# regression would pass. A scratch file is chowned to nobody before any
+# route is tried: if that fails, the cases are skipped with the reason, and
+# a later per-case chown that still fails counts as a FAIL, never a pass.
 # The setup, chmod and checks stay in this process; only the script runs as
 # nobody, from a copy, since the checkout's directories need not be
 # traversable by nobody (the copy is the same bytes, and these cases pass no
@@ -277,9 +284,22 @@ chmod 000 "$UnreadableDir/probe"
 probe_readable() {
   ${1+"$@"} bash -c '[ -r "$1" ] || cat -- "$1" >/dev/null 2>&1' bash "$UnreadableDir/probe" 2>/dev/null
 }
+# Hand a case's dest to nobody; a failure is counted as a FAIL (with chown's
+# own message on stderr), so the case can't pass on a root-owned dest.
+chown_to_nobody() {
+  chown "$NobodyUid:$NobodyGid" "$1" || {
+    FailCount=$((FailCount+1))
+    printf 'FAIL: chown %s to nobody (%s:%s)\n' "$1" "$NobodyUid" "$NobodyGid"
+  }
+}
 AsUser=(); UnreadableScript="$ScriptPath"; UnreadableSkip=
 if probe_readable; then
-  if NobodyUid=$(id -u nobody 2>/dev/null) && NobodyGid=$(id -g nobody 2>/dev/null); then
+  printf 'probe\n' > "$UnreadableDir/chown-probe"
+  if ! NobodyUid=$(id -u nobody 2>/dev/null) || ! NobodyGid=$(id -g nobody 2>/dev/null); then
+    UnreadableSkip="no 'nobody' user to run them as"
+  elif ! chown "$NobodyUid:$NobodyGid" "$UnreadableDir/chown-probe" 2>/dev/null; then
+    UnreadableSkip="this process can't chown a file to nobody (no CAP_CHOWN?), which the nobody route needs"
+  else
     # Let nobody reach the case files: traverse the tmp dir, read the dir,
     # the source and the script copy. The dests get their modes per case.
     chmod 711 "$TmpDir"; chmod 755 "$UnreadableDir"; chmod 644 "$UnreadableDir/src.md"
@@ -319,8 +339,6 @@ if probe_readable; then
         UnreadableSkip="no working setpriv, runuser or sudo -n route to an unprivileged user"
       fi
     fi
-  else
-    UnreadableSkip="no 'nobody' user to run them as"
   fi
 fi
 if [ -n "$UnreadableSkip" ]; then
@@ -333,7 +351,7 @@ else
       DestBefore=$(cksum < "$Dest")
       # On the nobody route, nobody must own dest, or mode 200 (write-only)
       # leaves nobody with no access at all and the case is a copy of 000.
-      [ ${#AsUser[@]} -eq 0 ] || chown "$NobodyUid:$NobodyGid" "$Dest"
+      [ ${#AsUser[@]} -eq 0 ] || chown_to_nobody "$Dest"
       chmod "$Mode" "$Dest"
       DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
       UnreadableOut=$(${AsUser[@]+"${AsUser[@]}"} "$UnreadableScript" ${DryFlag[@]+"${DryFlag[@]}"} "$TmpDir/unreadable/src.md" "$Dest" 2>"$TmpDir/unreadable/err"; printf 'exit=%s' "$?")
@@ -371,7 +389,7 @@ else
       fi
       case "$Shape" in
         file-400)
-          [ ${#AsUser[@]} -eq 0 ] || chown "$NobodyUid:$NobodyGid" "$Dest"
+          [ ${#AsUser[@]} -eq 0 ] || chown_to_nobody "$Dest"
           chmod 400 "$Dest" ;;
         dir-000) chmod 000 "$CaseDir" ;;
         newdir-555) chmod 555 "$CaseDir" ;;

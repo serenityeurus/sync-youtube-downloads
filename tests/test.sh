@@ -522,6 +522,33 @@ run_limited() {
   else "$@"
   fi
 }
+# Create the FIFO the "open" stdin case reads from. On failure print why and
+# return 1, so the caller fails loudly instead of writing to a regular file.
+# Also require the path to be a FIFO afterwards, in case mkfifo exits 0
+# without making one.
+make_stdin_fifo() {
+  local fifo_path=$1 mkfifo_error
+  if ! mkfifo_error=$(mkfifo "$fifo_path" 2>&1); then
+    printf 'mkfifo %s failed: %s' "$fifo_path" "${mkfifo_error:-no error output}"
+    return 1
+  fi
+  if [ ! -p "$fifo_path" ]; then
+    printf 'mkfifo %s exited 0 but left no FIFO there' "$fifo_path"
+    return 1
+  fi
+}
+# Prove the guard fires (issue #24): stub mkfifo on PATH, once failing and
+# once "succeeding" with a regular file, and check both are refused.
+mkdir -p "$TmpDir/mkfifo-stub/fail" "$TmpDir/mkfifo-stub/fake"
+printf '#!/bin/sh\necho "mkfifo: stub failure" >&2\nexit 1\n' > "$TmpDir/mkfifo-stub/fail/mkfifo"
+printf '#!/bin/sh\n: > "$1"\n' > "$TmpDir/mkfifo-stub/fake/mkfifo"
+chmod +x "$TmpDir/mkfifo-stub/fail/mkfifo" "$TmpDir/mkfifo-stub/fake/mkfifo"
+GuardOut=$(PATH="$TmpDir/mkfifo-stub/fail:$PATH" make_stdin_fifo "$TmpDir/mkfifo-stub/fail.fifo")
+check "mkfifo guard: failing mkfifo is refused" "$?/$GuardOut" "1/mkfifo $TmpDir/mkfifo-stub/fail.fifo failed: mkfifo: stub failure"
+check "mkfifo guard: failing mkfifo leaves no file" "$([ -e "$TmpDir/mkfifo-stub/fail.fifo" ] && echo exists || echo none)" none
+GuardOut=$(PATH="$TmpDir/mkfifo-stub/fake:$PATH" make_stdin_fifo "$TmpDir/mkfifo-stub/fake.fifo")
+check "mkfifo guard: regular file is refused" "$?/$GuardOut" "1/mkfifo $TmpDir/mkfifo-stub/fake.fifo exited 0 but left no FIFO there"
+
 DashDestWant="https://y.com/c/0 # zero
 
 # one
@@ -543,7 +570,13 @@ for StdinMode in piped open closed; do
       # a tracked background sleep on a FIFO, not a process substitution:
       # bash 3.2 (macOS) doesn't expose a process substitution's PID, so it
       # could not be stopped and would linger for 20 s after the check.
-      mkfifo "$TmpDir/open-stdin.fifo"
+      # If the FIFO can't be made, fail here and skip the run: the redirect
+      # below would otherwise create a regular file, stdin would hit EOF at
+      # once, and the case would pass without testing an open stdin.
+      if ! FifoError=$(make_stdin_fifo "$TmpDir/open-stdin.fifo"); then
+        check "dest named - stdin FIFO created (stdin open)" "$FifoError" "a FIFO at $TmpDir/open-stdin.fifo"
+        continue
+      fi
       sleep 20 > "$TmpDir/open-stdin.fifo" 2>/dev/null &
       StdinHolderPid=$!
       (cd "$TmpDir/dash-$StdinMode" && run_limited 10 "$ScriptPath" -- src.md - 2>/dev/null < "$TmpDir/open-stdin.fifo") ;;

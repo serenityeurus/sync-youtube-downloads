@@ -1,5 +1,6 @@
 {
   "dispatch": true,
   "escalationChannel": "channel:1571643397922488473",
-  "autonomy": "pr"
+  "autonomy": "pr",
+  "mode": "maintenance"
 }

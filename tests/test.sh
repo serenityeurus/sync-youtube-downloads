@@ -635,6 +635,31 @@ for StdinMode in piped open closed; do
   check "dest named - content (stdin $StdinMode)" "$(content "$TmpDir/dash-$StdinMode/-")" "$DashDestWant"
 done
 
+# Guard the open-stdin call site (issue #37). The stub checks above prove
+# make_stdin_fifo fails loudly, but a bare mkfifo in the "open" arm would
+# fail silently (the sleep redirect then makes a regular file, stdin hits EOF
+# at once) and every check would still pass. So read this file's own "open)"
+# arm, comments stripped, and require:
+#   1. exactly one "open)" arm, so the guard can't read the wrong code;
+#   2. no mkfifo anywhere in it (make_stdin_fifo doesn't contain the string);
+#   3. an "if ! VAR=$(make_stdin_fifo PATH)" guard, so a failure is acted on
+#      rather than ignored;
+#   4. the run reads stdin from that same PATH.
+# A static check, because the arm is inline in the loop and can't be run on
+# its own under a stubbed mkfifo. Comment stripping drops " #..." to end of
+# line, which is safe while the arm has no "#" inside strings.
+OpenArmCount=$(grep -cE '^[[:space:]]*open\)' "$Root/tests/test.sh")
+check "open-stdin call site: one open) arm in tests/test.sh" "$OpenArmCount" 1
+OpenArm=$(awk '
+  { code = $0; sub(/(^|[[:space:]])#.*$/, "", code) }
+  !in_arm && code ~ /^[[:space:]]*open\)/ { in_arm = 1 }
+  in_arm { print code; if (code ~ /;;[[:space:]]*$/) exit }
+' "$Root/tests/test.sh")
+check "open-stdin call site: no bare mkfifo in the open) arm" "$(printf '%s\n' "$OpenArm" | grep -n mkfifo)" ""
+OpenFifoPath=$(printf '%s\n' "$OpenArm" | sed -nE 's/^[[:space:]]*if ! [A-Za-z_][A-Za-z0-9_]*=\$\(make_stdin_fifo ("[^"]+")\); then[[:space:]]*$/\1/p')
+check "open-stdin call site: open) arm creates its FIFO via if ! ...make_stdin_fifo" "$([ -n "$OpenFifoPath" ] && echo guarded || echo unguarded)" guarded
+check "open-stdin call site: open) arm reads stdin from the guarded FIFO" "$(printf '%s\n' "$OpenArm" | grep -cF "< $OpenFifoPath)")" 1
+
 # --- Dest whose first line starts with a UTF-8 BOM (issue #11) --------------
 # Editors on Windows (and some sync tools) prefix the file with EF BB BF. The
 # URL on that line must still dedupe, and the BOM bytes must stay in place.

@@ -456,6 +456,30 @@ check "slash/empty dest creates nothing" "$(cd "$TmpDir/slash" && find . | LC_AL
 # Rejected even when the source is missing too: the dest shape is an
 # argument error, checked before any file is looked at.
 check "slash dest checked before source" "$(cd "$TmpDir/slash" && "$ScriptPath" -n missing.md newname/ 2>&1; printf 'exit=%s' "$?")" "sync-youtube-downloads: error: destination ends with '/' (a directory, not a file): newname/"$'\n'"exit=1"
+# Same order in real mode (issue #35), for both dest errors: the run must
+# fail on the dest with the same stderr and exit as the dry run, print
+# nothing on stdout, and create nothing (no missing.md, no newname).
+for BadDest in "" newname/; do
+  OrderDry=$(cd "$TmpDir/slash" && "$ScriptPath" -n missing.md "$BadDest" 2>&1 >/dev/null; printf 'exit=%s' "$?")
+  OrderReal=$(cd "$TmpDir/slash" && "$ScriptPath" missing.md "$BadDest" 2>"$TmpDir/slash-order.err"; printf 'exit=%s' "$?")
+  check "bad dest checked before missing source, real mode (${BadDest:-empty})" "$(cat "$TmpDir/slash-order.err")"$'\n'"$OrderReal" "$OrderDry"
+  check "bad dest checked before missing source, real mode (${BadDest:-empty}) is the dest error" "$(grep -c 'error: destination ' "$TmpDir/slash-order.err")/$(grep -c 'source file' "$TmpDir/slash-order.err")" "1/0"
+done
+check "bad dest before missing source creates nothing" "$(cd "$TmpDir/slash" && find . | LC_ALL=C sort | paste -sd ' ' -)" ". ./dir ./src.md"
+# A trailing slash on an existing regular file (issue #35) is rejected with
+# the same trailing-slash message, not "not a regular file" or "cannot
+# write" (the OS reports ENOTDIR for file.txt/), and the file is untouched.
+mkdir "$TmpDir/slash-file"
+printf 'https://y.com/c/1 # one\n' > "$TmpDir/slash-file/src.md"
+printf 'https://z.com/c/z # Zed\n' > "$TmpDir/slash-file/file.txt"
+FileSlashBefore=$(cksum < "$TmpDir/slash-file/file.txt")
+for RunMode in real dry; do
+  DryFlag=(); [ "$RunMode" = dry ] && DryFlag=(-n)
+  FileSlashOut=$(cd "$TmpDir/slash-file" && "$ScriptPath" ${DryFlag[@]+"${DryFlag[@]}"} src.md file.txt/ 2>"$TmpDir/slash-file.err"; printf 'exit=%s' "$?")
+  check "file.txt/ dest ($RunMode) exit, no stdout" "$FileSlashOut" "exit=1"
+  check "file.txt/ dest ($RunMode) message" "$(cat "$TmpDir/slash-file.err")" "sync-youtube-downloads: error: destination ends with '/' (a directory, not a file): file.txt/"
+  check "file.txt/ dest ($RunMode) file unchanged" "$(cksum < "$TmpDir/slash-file/file.txt")" "$FileSlashBefore"
+done
 # A dest without the slash is unaffected: dir (existing directory) keeps its
 # own error, and dir/new.txt is a normal file path.
 check "dir dest without slash still not a regular file" "$(cd "$TmpDir/slash" && "$ScriptPath" -n src.md dir 2>&1 >/dev/null; printf 'exit=%s' "$?")" "sync-youtube-downloads: error: destination is not a regular file: dir"$'\n'"exit=1"

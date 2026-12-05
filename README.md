@@ -50,5 +50,20 @@ Without a profile, or without an `OUTPUT_` key for it, no `--output` is written.
 Existing destination files are not rewritten: dedup recognizes both the old
 `URL ... # name` lines and the block layout, and running the same sync twice
 appends nothing. Exactly one blank line separates existing content from new
-blocks. See `--help` for the env file lookup order, matching rules and exit
-codes. Run the tests with `make ci`.
+blocks.
+
+The destination is checked before anything else, so a broken destination
+fails on the first run, not the day a new channel arrives. The check is the
+same in real and `--dry-run` modes, and it runs even when nothing would be
+appended:
+
+- A destination that exists but can't be written (for example a read-only
+  file) exits 1 with `cannot write <path>`.
+- A destination that doesn't exist yet is created, so its directory must
+  exist and be writable. If it isn't (missing, unwritable or not searchable),
+  the script exits 1 with `cannot write <path>`.
+- A dangling symlink exits 1 with `destination is a dangling symlink ...`.
+
+To get a clean run, make the destination writable or point the script at a
+different one. See `--help` for the env file lookup order, matching rules and
+exit codes. Run the tests with `make ci`.

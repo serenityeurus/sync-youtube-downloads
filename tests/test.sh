@@ -855,6 +855,56 @@ for BadLocale in C C.UTF-8; do
   check "BOM + invalid UTF-8 source ($BadLocale) raw bytes copied" "$(od -An -tx1 2>/dev/null < "$BadDest" | tr -d ' \n')" "$(printf '# caf\351\nhttps://y.com/c/1\n\n# \303x\nhttps://y.com/c/2\n\n' | od -An -tx1 | tr -d ' \n')"
 done
 
+# --- Env file with invalid UTF-8 bytes (issue #33) ---------------------------
+# Invalid bytes in a comment, in another profile's value and in the requested
+# profile's value, several of them a lone UTF-8 lead byte (\303) right before
+# the newline. Before the fix, in a UTF-8 locale:
+#   - macOS sed aborted the "Available:" pipeline with "RE error: illegal
+#     byte sequence" (exit 1, no message from the script);
+#   - GNU sed's ".*" stopped at the first invalid byte, so the rest of the
+#     value leaked into the "Available:" list;
+#   - bash 5.2 on glibc read "\303\n" as one character, so read -r joined
+#     that line with the next: the found value gained "\n<next line>", and a
+#     profile right after such a line (here OTHER, after the comment) was
+#     not found at all.
+# A found profile's value and template must come through byte for byte.
+# en_US.UTF-8 runs only where it is installed (the CI image has C.UTF-8).
+mkdir "$TmpDir/badenv"
+BadEnv="$TmpDir/badenv/bad.env"
+printf '%s\n' \
+  $'# notes caf\351 \377\376 \303' \
+  $'PROFILE_OTHER=--other caf\351 \303' \
+  $'PROFILE_MUSIC_VIDEOS=--mv \303\251 caf\351 \377 \303' \
+  $'OUTPUT_MUSIC_VIDEOS=/t/%(title)s.\351' \
+  'PROFILE_LAST=--last' > "$BadEnv"
+printf 'https://y.com/c/1 # one\n' > "$TmpDir/badenv/src.md"
+BadEnvLocales="C C.UTF-8"
+# grep without -q reads all of locale's output: with -q, locale can die of
+# SIGPIPE and pipefail turns that into "not installed".
+if locale -a 2>/dev/null | grep -ixE 'en_US\.utf-?8' >/dev/null; then
+  BadEnvLocales="$BadEnvLocales en_US.UTF-8"
+else
+  echo "skip: invalid UTF-8 env file tests under en_US.UTF-8 (locale not installed)"
+fi
+hex() { od -An -tx1 | tr -d ' \n'; }
+for BadLocale in $BadEnvLocales; do
+  for BadProfile in music-videos other last; do
+    BadDest="$TmpDir/badenv/$BadProfile-$BadLocale.txt"
+    case "$BadProfile" in
+      music-videos) BadLine=$'https://y.com/c/1 --mv \303\251 caf\351 \377 \303 --output \'/t/%(title)s.\351\'' ;;
+      other) BadLine=$'https://y.com/c/1 --other caf\351 \303' ;;
+      last) BadLine='https://y.com/c/1 --last' ;;
+    esac
+    LC_ALL=$BadLocale "$ScriptPath" -e "$BadEnv" "$TmpDir/badenv/src.md" "$BadDest" "$BadProfile" 2>"$TmpDir/badenv/err"
+    check "invalid UTF-8 env ($BadProfile, $BadLocale) exit" "$?" 0
+    check "invalid UTF-8 env ($BadProfile, $BadLocale) stderr" "$(cat "$TmpDir/badenv/err")" "appended 1 channel(s) to $BadDest"
+    check "invalid UTF-8 env ($BadProfile, $BadLocale) bytes" "$({ hex < "$BadDest"; } 2>/dev/null)" "$(printf '# one\n%s\n\n' "$BadLine" | hex)"
+  done
+  BadErr=$(LC_ALL=$BadLocale "$ScriptPath" -e "$BadEnv" -n "$TmpDir/badenv/src.md" "$TmpDir/badenv/x.txt" nope 2>&1 >/dev/null; printf 'exit=%s' "$?")
+  check "invalid UTF-8 env (unknown profile, $BadLocale) Available list" "$BadErr" "sync-youtube-downloads: error: unknown profile 'nope' (no PROFILE_NOPE in $BadEnv). Available: last music-videos other
+exit=2"
+done
+
 # --- Dry run stdout equals the bytes a real run appends ----------------------
 # For each dest shape: copy it, dry-run against the original, real-run the
 # copy, and compare stdout with the bytes after the original length.

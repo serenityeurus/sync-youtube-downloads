@@ -222,8 +222,16 @@ main() {
     # Overrides are collected as "channel-key<TAB>template" lines in file
     # order; awk keeps the last one per channel key. A tab can't occur in a
     # channel key that matches a URL, since URLs end at whitespace.
+    #
+    # read runs under LC_ALL=C (the prefix only lasts for the builtin, it
+    # doesn't leak into the rest of the script). In a UTF-8 locale, bash 5.2
+    # on glibc reads a lone lead byte before the newline ("caf\303\n") as one
+    # character, so it doesn't see the newline and joins that line with the
+    # next: the profile value gains "\n<next line>", and a profile right after
+    # such a line (an invalid byte at the end of a comment) is never found.
+    # macOS bash 3.2 is not affected. The env file is handled as bytes.
     found=0
-    while IFS= read -r line || [ -n "$line" ]; do
+    while LC_ALL=C IFS= read -r line || [ -n "$line" ]; do
       line="${line%$'\r'}"
       line="${line#export }"
       case "$line" in
@@ -236,7 +244,14 @@ main() {
     done < "$env_file"
 
     if [ "$found" -ne 1 ]; then
-      available=$(sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' < "$env_file" \
+      # The whole pipeline runs under LC_ALL=C, for the same reason as awk
+      # below: in a UTF-8 locale an invalid byte anywhere in the env file
+      # (a comment, another profile's value) made macOS sed abort with "RE
+      # error: illegal byte sequence" (exit 1 via pipefail, no message), and
+      # made GNU sed's ".*" stop at the byte, leaking the rest of the value
+      # into the list. Names are [A-Z0-9_], so C sorting is plain byte order.
+      available=$(export LC_ALL=C
+        sed -n -E 's/^(export )?PROFILE_([A-Z0-9_]+)=.*/\2/p' < "$env_file" \
         | tr 'A-Z_' 'a-z-' | sort -u | paste -sd ' ' -)
       die "unknown profile '$profile' (no $key in $env_file). Available: ${available:-none}"
     fi

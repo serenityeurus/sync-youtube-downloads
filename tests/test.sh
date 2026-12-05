@@ -688,6 +688,40 @@ for BomLocale in C C.UTF-8; do
   done
 done
 
+# --- Dest that holds only a UTF-8 BOM (issue #22) ---------------------------
+# A dest that is just EF BB BF ("bom") or EF BB BF plus a newline ("bom-nl")
+# has no content: the first block goes straight after it, with no blank line
+# in between, exactly as for an empty dest. The BOM bytes (and the newline
+# that "bom-nl" already has) stay as they are. Dry-run stdout must be the
+# bytes the real run appends, and a second run appends nothing. Both locales,
+# as for issue #11.
+mkdir "$TmpDir/bom-only"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/bom-only/src.md"
+BomOnlyBlocks=$'# one\nhttps://y.com/c/1\n\nhttps://y.com/c/2\n\n'
+for BomLocale in C C.UTF-8; do
+  for BomShape in bom bom-nl; do
+    BomDest="$TmpDir/bom-only/$BomShape-$BomLocale.txt"
+    case "$BomShape" in
+      bom) printf '\357\273\277' > "$BomDest"; BomOrig=$'\357\273\277' ;;
+      bom-nl) printf '\357\273\277\n' > "$BomDest"; BomOrig=$'\357\273\277\n' ;;
+    esac
+    BomSum=$(cksum < "$BomDest"); BomSize=$(wc -c < "$BomDest")
+    BomDry=$(LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom-only/src.md" "$BomDest" 2>/dev/null; printf 'exit=%s.' "$?")
+    check "BOM-only dest ($BomShape, $BomLocale) dry run prints the blocks, no separator" "$BomDry" "${BomOnlyBlocks}exit=0."
+    check "BOM-only dest ($BomShape, $BomLocale) dry run leaves dest unchanged" "$(cksum < "$BomDest")" "$BomSum"
+    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom-only/src.md" "$BomDest" 2>/dev/null
+    check "BOM-only dest ($BomShape, $BomLocale) first run exit" "$?" 0
+    check "BOM-only dest ($BomShape, $BomLocale) content" "$(content "$BomDest")" "$BomOrig$BomOnlyBlocks."
+    check "BOM-only dest ($BomShape, $BomLocale) original bytes unchanged" "$(head -c "$BomSize" < "$BomDest" | cksum)" "$BomSum"
+    check "BOM-only dest ($BomShape, $BomLocale) dry run equals appended bytes" "${BomDry%exit=0.}." "$(tail -c "+$((BomSize + 1))" < "$BomDest"; printf .)"
+    BomBefore=$(cksum < "$BomDest")
+    check "BOM-only dest ($BomShape, $BomLocale) second dry run prints nothing" "$(LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom-only/src.md" "$BomDest" 2>/dev/null; printf .)" "."
+    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom-only/src.md" "$BomDest" 2>/dev/null
+    check "BOM-only dest ($BomShape, $BomLocale) second run exit" "$?" 0
+    check "BOM-only dest ($BomShape, $BomLocale) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+  done
+done
+
 # --- Source whose first line starts with a UTF-8 BOM (issue #18) ------------
 # Same BOM as above, on the source side: the URL on line 1 must still be
 # recognised, so that channel is synced exactly once, with its name, and the

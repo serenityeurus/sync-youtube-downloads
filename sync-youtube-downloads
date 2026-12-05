@@ -13,6 +13,10 @@ set -euo pipefail
 # "-" as stdin even after "--", hence the redirection for tail. awk gets
 # awk_file_operand.
 ProgName=$(basename -- "$0")
+# UTF-8 byte order mark, as hex bytes and its length in bytes. The awk
+# program below has its own copy (bom), since awk can't read these.
+BomHex=efbbbf
+BomSize=3
 
 usage() {
   cat <<EOF
@@ -30,7 +34,9 @@ under PROFILE_<NAME> (here PROFILE_MUSIC_VIDEOS) follows the URL. If the env
 file also has an output template for that profile and channel, it is appended
 as --output '<template>' (shell-quoted). Without PROFILE the URL line is just
 the URL. A channel without a comment gets no "# comment" line. Exactly one
-blank line separates existing content from the first new block.
+blank line separates existing content from the first new block. A UTF-8 BOM
+at the start of DESTINATION is kept but is not content: a DESTINATION that
+holds only a BOM gets the first block right after it.
 
 Arguments:
   SOURCE        File to read channel lines from (e.g. ~/notes/pages/musicians.md)
@@ -114,6 +120,7 @@ main() {
   local source_file dest_file profile profile_string="" candidate key found line available
   local output_key output_default="" output_overrides="" override_rest
   local dest_missing="" dest_for_read dest_dir new_blocks count last_line separator=""
+  local dest_size dest_bom_whole_line
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -333,8 +340,24 @@ main() {
   # Work out the bytes that go before the first new block, without touching
   # the file, so --dry-run can print exactly what a real run appends.
   if [ "$count" -gt 0 ] && [ -z "$dest_missing" ] && [ -s "$dest_file" ]; then
+    # A UTF-8 BOM at the start of the dest is not content (issue #22). When
+    # line 1 is the whole file (no newline before the last byte), the blank
+    # check below reads that line without its BOM, so a BOM-only dest, with
+    # or without a newline, gets no blank line before the first block. A
+    # dest of exactly the BOM also skips the newline fix: it is treated like
+    # an empty dest and the first block follows the BOM directly. The BOM
+    # bytes themselves are never rewritten; this only decides the separator.
+    # A BOM later in the file (doubled, mid-file) is not special here (#20).
+    dest_size=$(wc -c < "$dest_file" | tr -d ' ')
+    dest_bom_whole_line=""
+    if [ "$(head -c "$BomSize" < "$dest_file" | od -An -tx1 | tr -d ' \n')" = "$BomHex" ] \
+      && [ "$(tail -n 1 < "$dest_file" | wc -c | tr -d ' ')" -eq "$dest_size" ]; then
+      dest_bom_whole_line=1
+    fi
     # Make sure the existing content ends with a newline.
-    if [ "$(tail -c 1 < "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
+    if [ -n "$dest_bom_whole_line" ] && [ "$dest_size" -eq "$BomSize" ]; then
+      :
+    elif [ "$(tail -c 1 < "$dest_file" | od -An -c | tr -d ' ')" != '\n' ]; then
       separator=$'\n'
     fi
     # One blank line between existing content and the first new block,
@@ -344,7 +367,11 @@ main() {
     # LC_ALL=C for the same reason as awk: macOS tr in a UTF-8 locale stops
     # at an invalid byte with "Illegal byte sequence" and exits 1, which
     # pipefail turns into a failed run.
-    last_line=$(tail -n 1 < "$dest_file" | LC_ALL=C tr -d ' \t\r')
+    if [ -n "$dest_bom_whole_line" ]; then
+      last_line=$(tail -c "+$((BomSize + 1))" < "$dest_file" | LC_ALL=C tr -d ' \t\r\n')
+    else
+      last_line=$(tail -n 1 < "$dest_file" | LC_ALL=C tr -d ' \t\r')
+    fi
     if [ -n "$last_line" ]; then
       separator="$separator"$'\n'
     fi

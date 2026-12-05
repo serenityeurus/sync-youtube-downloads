@@ -20,3 +20,21 @@ jobs:
           else
             echo "No 'make ci' target yet; add one to run real checks."
           fi
+
+  # The full test suite again with gawk as the script's awk in a UTF-8
+  # locale (issue #21); the job above uses the image's default awk (mawk).
+  # make test-gawk also runs the BOM cases with gawk forced multibyte, so
+  # the length(bom) == 1 branch is exercised. See the Makefile.
+  gawk:
+    runs-on: docker
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: install gawk
+        run: |
+          if ! command -v gawk >/dev/null; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gawk
+          fi
+      - name: test with gawk
+        run: make test-gawk GAWK_LOCALE=C.UTF-8

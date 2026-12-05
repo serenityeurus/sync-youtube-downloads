@@ -21,10 +21,16 @@ Environment:
            the user nobody
            via setpriv, runuser or sudo -n, so nobody must be able to reach
            that directory; if not, those cases are skipped with the reason.
-  SYD_ENV_FILE is set (not read) for the script under test.
+  SYD_TEST_MULTIBYTE_LOCALE  when set (e.g. C.UTF-8), the BOM cases also run
+           with awk forced to LC_ALL=<locale>, plus a check that fails unless
+           that awk counts the BOM as one character. Unset, nothing changes.
+           make test-gawk sets it.
+  SYD_ENV_FILE is set (not read) for the script under test, and
+  SYD_TEST_MULTIBYTE_AWK for the multibyte awk wrapper.
 
 Example:
   tests/test.sh        # or: make test (make ci also runs lint)
+  make test-gawk       # the suite again with gawk, BOM cases multibyte
 EOF
   exit 0
 fi
@@ -660,6 +666,36 @@ OpenFifoPath=$(printf '%s\n' "$OpenArm" | sed -nE 's/^[[:space:]]*if ! [A-Za-z_]
 check "open-stdin call site: open) arm creates its FIFO via if ! ...make_stdin_fifo" "$([ -n "$OpenFifoPath" ] && echo guarded || echo unguarded)" guarded
 check "open-stdin call site: open) arm reads stdin from the guarded FIFO" "$(printf '%s\n' "$OpenArm" | grep -cF "< $OpenFifoPath)")" 1
 
+# --- Multibyte awk for the BOM cases (issue #21) ----------------------------
+# The script runs awk under LC_ALL=C, so every awk reads bytes there and its
+# length(bom) is 3, whatever locale the suite runs in. To exercise the
+# multibyte branch (length(bom) == 1), SYD_TEST_MULTIBYTE_LOCALE=<locale>
+# makes the BOM cases below run a second time with "awk" on PATH replaced
+# by a wrapper that execs the current awk with LC_ALL forced to <locale>
+# (make test-gawk sets it, with gawk as awk). Only the BOM cases: forced
+# multibyte, gawk rewrites invalid UTF-8 to U+FFFD and warns on stderr, so
+# the invalid UTF-8 cases further down fail by design (that is why the
+# script pins LC_ALL=C). Unset (plain make test), nothing changes.
+# The check below fails the run if the wrapper's awk doesn't count the BOM
+# as one character (no multibyte support, or the locale doesn't exist), so
+# the multibyte branch can't silently go unexercised.
+BomAwkModes=(byte)
+if [ -n "${SYD_TEST_MULTIBYTE_LOCALE:-}" ]; then
+  MultibyteAwkDir="$TmpDir/multibyte-awk"
+  mkdir "$MultibyteAwkDir"
+  # Resolved now, so the wrapper can't find itself on PATH.
+  SYD_TEST_MULTIBYTE_AWK=$(command -v awk); export SYD_TEST_MULTIBYTE_AWK SYD_TEST_MULTIBYTE_LOCALE
+  # shellcheck disable=SC2016 # the wrapper expands these when it runs
+  printf '%s\n' '#!/bin/sh' 'LC_ALL=$SYD_TEST_MULTIBYTE_LOCALE; export LC_ALL' 'exec "$SYD_TEST_MULTIBYTE_AWK" "$@"' > "$MultibyteAwkDir/awk"
+  chmod 755 "$MultibyteAwkDir/awk"
+  echo "note: BOM cases also run with awk = $SYD_TEST_MULTIBYTE_AWK forced to LC_ALL=$SYD_TEST_MULTIBYTE_LOCALE"
+  check "multibyte awk counts the BOM as one character (LC_ALL=$SYD_TEST_MULTIBYTE_LOCALE)" "$(LC_ALL=C PATH="$MultibyteAwkDir:$PATH" awk 'BEGIN { print length("\357\273\277") }' 2>&1)" 1
+  BomAwkModes+=(multibyte)
+fi
+# Print the PATH and the test-name suffix for a BOM awk mode.
+bom_awk_path() { if [ "$1" = multibyte ]; then printf '%s' "$MultibyteAwkDir:$PATH"; else printf '%s' "$PATH"; fi; }
+bom_awk_tag() { if [ "$1" = multibyte ]; then printf ', multibyte awk'; fi; }
+
 # --- Dest whose first line starts with a UTF-8 BOM (issue #11) --------------
 # Editors on Windows (and some sync tools) prefix the file with EF BB BF. The
 # URL on that line must still dedupe, and the BOM bytes must stay in place.
@@ -667,24 +703,27 @@ check "open-stdin call site: open) arm reads stdin from the guarded FIFO" "$(pri
 # one character, a byte awk as three.
 mkdir "$TmpDir/bom"
 printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/bom/src.md"
-for BomLocale in C C.UTF-8; do
-  for BomShape in url bullet; do
-    BomDest="$TmpDir/bom/$BomShape-$BomLocale.txt"
-    case "$BomShape" in
-      url) printf '\357\273\277https://y.com/c/1 # one\n' > "$BomDest" ;;
-      bullet) printf '\357\273\277- https://y.com/c/1 # one\n' > "$BomDest" ;;
-    esac
-    BomFirstLine=$(head -n 1 < "$BomDest"; printf .)
-    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
-    check "BOM dest ($BomShape, $BomLocale) first run exit" "$?" 0
-    check "BOM dest ($BomShape, $BomLocale) first run appends only the new URL" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
-    BomBefore=$(cksum < "$BomDest")
-    check "BOM dest ($BomShape, $BomLocale) second dry run prints nothing" "$(LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null; printf .)" "."
-    LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
-    check "BOM dest ($BomShape, $BomLocale) second run exit" "$?" 0
-    check "BOM dest ($BomShape, $BomLocale) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
-    check "BOM dest ($BomShape, $BomLocale) keeps BOM bytes" "$(head -c 3 < "$BomDest" | od -An -tx1 | tr -d ' \n')" "efbbbf"
-    check "BOM dest ($BomShape, $BomLocale) first line unchanged" "$(head -n 1 < "$BomDest"; printf .)" "$BomFirstLine"
+for BomAwkMode in "${BomAwkModes[@]}"; do
+  BomPath=$(bom_awk_path "$BomAwkMode"); BomTag=$(bom_awk_tag "$BomAwkMode")
+  for BomLocale in C C.UTF-8; do
+    for BomShape in url bullet; do
+      BomDest="$TmpDir/bom/$BomShape-$BomLocale-$BomAwkMode.txt"
+      case "$BomShape" in
+        url) printf '\357\273\277https://y.com/c/1 # one\n' > "$BomDest" ;;
+        bullet) printf '\357\273\277- https://y.com/c/1 # one\n' > "$BomDest" ;;
+      esac
+      BomFirstLine=$(head -n 1 < "$BomDest"; printf .)
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
+      check "BOM dest ($BomShape, $BomLocale$BomTag) first run exit" "$?" 0
+      check "BOM dest ($BomShape, $BomLocale$BomTag) first run appends only the new URL" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
+      BomBefore=$(cksum < "$BomDest")
+      check "BOM dest ($BomShape, $BomLocale$BomTag) second dry run prints nothing" "$(PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null; printf .)" "."
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom/src.md" "$BomDest" 2>/dev/null
+      check "BOM dest ($BomShape, $BomLocale$BomTag) second run exit" "$?" 0
+      check "BOM dest ($BomShape, $BomLocale$BomTag) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+      check "BOM dest ($BomShape, $BomLocale$BomTag) keeps BOM bytes" "$(head -c 3 < "$BomDest" | od -An -tx1 | tr -d ' \n')" "efbbbf"
+      check "BOM dest ($BomShape, $BomLocale$BomTag) first line unchanged" "$(head -n 1 < "$BomDest"; printf .)" "$BomFirstLine"
+    done
   done
 done
 
@@ -729,30 +768,33 @@ done
 # The BOM on a non-URL header line ("header" shape) must not hide the URL on
 # the next line either. "both" has a BOM on source and dest line 1.
 mkdir "$TmpDir/bom-src"
-for BomLocale in C C.UTF-8; do
-  for BomShape in url bullet header both; do
-    BomSrc="$TmpDir/bom-src/$BomShape-$BomLocale.md"
-    BomDest="$TmpDir/bom-src/$BomShape-$BomLocale.txt"
-    case "$BomShape" in
-      url|both) printf '\357\273\277https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
-      bullet) printf '\357\273\277- https://y.com/c/1 # one\n- https://y.com/c/2\n' > "$BomSrc" ;;
-      header) printf '\357\273\277# Channels\nhttps://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
-    esac
-    BomWant=$'# one\nhttps://y.com/c/1\n\nhttps://y.com/c/2\n\n.'
-    if [ "$BomShape" = both ]; then
-      printf '\357\273\277https://z.com/c/z # Zed\n' > "$BomDest"
-      BomWant=$'\357\273\277https://z.com/c/z # Zed\n\n'"$BomWant"
-    fi
-    LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
-    check "BOM source ($BomShape, $BomLocale) first run exit" "$?" 0
-    check "BOM source ($BomShape, $BomLocale) first run syncs each channel once" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
-    check "BOM source ($BomShape, $BomLocale) first run content" "$(content "$BomDest")" "$BomWant"
-    check "BOM source ($BomShape, $BomLocale) BOM bytes copied" "$(LC_ALL=C grep -c $'\357\273\277' < "$BomDest")" "$([ "$BomShape" = both ] && echo 1 || echo 0)"
-    BomBefore=$(cksum < "$BomDest")
-    check "BOM source ($BomShape, $BomLocale) second dry run prints nothing" "$(LC_ALL=$BomLocale "$ScriptPath" -n "$BomSrc" "$BomDest" 2>/dev/null; printf .)" "."
-    LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
-    check "BOM source ($BomShape, $BomLocale) second run exit" "$?" 0
-    check "BOM source ($BomShape, $BomLocale) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+for BomAwkMode in "${BomAwkModes[@]}"; do
+  BomPath=$(bom_awk_path "$BomAwkMode"); BomTag=$(bom_awk_tag "$BomAwkMode")
+  for BomLocale in C C.UTF-8; do
+    for BomShape in url bullet header both; do
+      BomSrc="$TmpDir/bom-src/$BomShape-$BomLocale-$BomAwkMode.md"
+      BomDest="$TmpDir/bom-src/$BomShape-$BomLocale-$BomAwkMode.txt"
+      case "$BomShape" in
+        url|both) printf '\357\273\277https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
+        bullet) printf '\357\273\277- https://y.com/c/1 # one\n- https://y.com/c/2\n' > "$BomSrc" ;;
+        header) printf '\357\273\277# Channels\nhttps://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$BomSrc" ;;
+      esac
+      BomWant=$'# one\nhttps://y.com/c/1\n\nhttps://y.com/c/2\n\n.'
+      if [ "$BomShape" = both ]; then
+        printf '\357\273\277https://z.com/c/z # Zed\n' > "$BomDest"
+        BomWant=$'\357\273\277https://z.com/c/z # Zed\n\n'"$BomWant"
+      fi
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
+      check "BOM source ($BomShape, $BomLocale$BomTag) first run exit" "$?" 0
+      check "BOM source ($BomShape, $BomLocale$BomTag) first run syncs each channel once" "$(grep -c 'https://y.com/c/1' < "$BomDest")/$(grep -c 'https://y.com/c/2' < "$BomDest")" "1/1"
+      check "BOM source ($BomShape, $BomLocale$BomTag) first run content" "$(content "$BomDest")" "$BomWant"
+      check "BOM source ($BomShape, $BomLocale$BomTag) BOM bytes copied" "$(LC_ALL=C grep -c $'\357\273\277' < "$BomDest")" "$([ "$BomShape" = both ] && echo 1 || echo 0)"
+      BomBefore=$(cksum < "$BomDest")
+      check "BOM source ($BomShape, $BomLocale$BomTag) second dry run prints nothing" "$(PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" -n "$BomSrc" "$BomDest" 2>/dev/null; printf .)" "."
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$BomSrc" "$BomDest" 2>/dev/null
+      check "BOM source ($BomShape, $BomLocale$BomTag) second run exit" "$?" 0
+      check "BOM source ($BomShape, $BomLocale$BomTag) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+    done
   done
 done
 # A BOM is only stripped at the very start of the file: one later in the

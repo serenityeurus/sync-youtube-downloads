@@ -589,6 +589,7 @@ make_stdin_fifo() {
 # once "succeeding" with a regular file, and check both are refused.
 mkdir -p "$TmpDir/mkfifo-stub/fail" "$TmpDir/mkfifo-stub/fake"
 printf '#!/bin/sh\necho "mkfifo: stub failure" >&2\nexit 1\n' > "$TmpDir/mkfifo-stub/fail/mkfifo"
+# shellcheck disable=SC2016 # "$1" must reach the stub unexpanded; the stub expands it
 printf '#!/bin/sh\n: > "$1"\n' > "$TmpDir/mkfifo-stub/fake/mkfifo"
 chmod +x "$TmpDir/mkfifo-stub/fail/mkfifo" "$TmpDir/mkfifo-stub/fake/mkfifo"
 GuardOut=$(PATH="$TmpDir/mkfifo-stub/fail:$PATH" make_stdin_fifo "$TmpDir/mkfifo-stub/fail.fifo")

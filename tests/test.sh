@@ -650,10 +650,39 @@ done
 #   2. no mkfifo anywhere in it (make_stdin_fifo doesn't contain the string);
 #   3. an "if ! VAR=$(make_stdin_fifo PATH)" guard, so a failure is acted on
 #      rather than ignored;
+#   3b. that guard's failure branch (up to the first "fi") leaves the loop
+#      iteration with "continue" or "exit" as a command of its own, so
+#      neutering it to ":" (fall through and run with a regular file as
+#      stdin) is caught (issue #43);
 #   4. the run reads stdin from that same PATH.
 # A static check, because the arm is inline in the loop and can't be run on
 # its own under a stubbed mkfifo. Comment stripping drops " #..." to end of
 # line, which is safe while the arm has no "#" inside strings.
+# Print the lines of the failure branch of the "if ! VAR=$(make_stdin_fifo ..."
+# guard in the text on stdin: everything after its "then" line up to the first
+# "fi" line. Prints nothing when there is no such guard.
+fifo_guard_failure_branch() {
+  awk '
+    in_branch && /^[[:space:]]*fi([[:space:]]|;|$)/ { exit }
+    in_branch { print }
+    /^[[:space:]]*if ! [A-Za-z_][A-Za-z0-9_]*=\$\(make_stdin_fifo [^)]*\); then[[:space:]]*$/ { in_branch = 1 }
+  '
+}
+# Succeed when the text on stdin has a "continue" or "exit" command line.
+leaves_iteration() {
+  grep -qE '^[[:space:]]*(continue|exit)([[:space:]]+[0-9]+)?[[:space:]]*(;|$)'
+}
+# Prove the branch check itself: a neutered ":" arm must fail it, a "continue"
+# or "exit" arm must pass it, and "exit" inside a string or after "fi" must not.
+BranchSample='if ! E=$(make_stdin_fifo "$P"); then
+  check "x" "$E" "y"
+  :
+fi'
+check "fifo guard branch: ':' arm does not leave the iteration" "$(printf '%s\n' "$BranchSample" | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" stays
+check "fifo guard branch: 'continue' arm leaves the iteration" "$(printf '%s\n' "$BranchSample" | sed 's/^  :$/  continue/' | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" leaves
+check "fifo guard branch: 'exit 1' arm leaves the iteration" "$(printf '%s\n' "$BranchSample" | sed 's/^  :$/  exit 1/' | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" leaves
+check "fifo guard branch: 'exit' in a string does not count" "$(printf '%s\n' "$BranchSample" | sed 's/^  :$/  check "exit" a b/' | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" stays
+check "fifo guard branch: 'continue' after the fi does not count" "$(printf '%s\n' "$BranchSample" | sed 's/^fi$/fi\ncontinue/' | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" stays
 OpenArmCount=$(grep -cE '^[[:space:]]*open\)' "$Root/tests/test.sh")
 check "open-stdin call site: one open) arm in tests/test.sh" "$OpenArmCount" 1
 OpenArm=$(awk '
@@ -664,6 +693,7 @@ OpenArm=$(awk '
 check "open-stdin call site: no bare mkfifo in the open) arm" "$(printf '%s\n' "$OpenArm" | grep -n mkfifo)" ""
 OpenFifoPath=$(printf '%s\n' "$OpenArm" | sed -nE 's/^[[:space:]]*if ! [A-Za-z_][A-Za-z0-9_]*=\$\(make_stdin_fifo ("[^"]+")\); then[[:space:]]*$/\1/p')
 check "open-stdin call site: open) arm creates its FIFO via if ! ...make_stdin_fifo" "$([ -n "$OpenFifoPath" ] && echo guarded || echo unguarded)" guarded
+check "open-stdin call site: failure branch of the make_stdin_fifo guard leaves the iteration (continue or exit)" "$(printf '%s\n' "$OpenArm" | fifo_guard_failure_branch | leaves_iteration && echo leaves || echo stays)" leaves
 check "open-stdin call site: open) arm reads stdin from the guarded FIFO" "$(printf '%s\n' "$OpenArm" | grep -cF "< $OpenFifoPath)")" 1
 
 # --- Multibyte awk for the BOM cases (issue #21) ----------------------------

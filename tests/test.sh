@@ -758,6 +758,51 @@ for BomAwkMode in "${BomAwkModes[@]}"; do
   done
 done
 
+# --- Doubled BOM, or U+FEFF on a later dest line (issue #20) -----------------
+# Only the BOM at the very start of line 1 used to be ignored. A doubled
+# leading BOM, or a U+FEFF in front of a URL on any later line (a dest edited
+# or concatenated from BOM-prefixed files), hid that URL from the dedupe, so
+# its channel was appended again on every run. Each shape below already holds
+# c/1, so only c/2 may be appended, once: the second run (and dry run) must do
+# nothing. The bytes already in the dest, BOMs included, must never change,
+# and the BOM count stays what it was. "plain" has no BOM at all and pins the
+# unchanged behaviour. Both locales, as for the cases above.
+mkdir "$TmpDir/bom-edge"
+printf 'https://y.com/c/1 # one\nhttps://y.com/c/2\n' > "$TmpDir/bom-edge/src.md"
+for BomAwkMode in "${BomAwkModes[@]}"; do
+  BomPath=$(bom_awk_path "$BomAwkMode"); BomTag=$(bom_awk_tag "$BomAwkMode")
+  for BomLocale in C C.UTF-8; do
+    for BomShape in plain double triple double-bullet later later-bullet later-double indented; do
+      BomDest="$TmpDir/bom-edge/$BomShape-$BomLocale-$BomAwkMode.txt"
+      case "$BomShape" in
+        plain) printf '# zed\nhttps://z.com/c/z\n\n# one\nhttps://y.com/c/1\n' > "$BomDest"; BomCount=0 ;;
+        double) printf '\357\273\277\357\273\277https://y.com/c/1 # one\n' > "$BomDest"; BomCount=2 ;;
+        triple) printf '\357\273\277\357\273\277\357\273\277https://y.com/c/1 # one\n' > "$BomDest"; BomCount=3 ;;
+        double-bullet) printf '\357\273\277\357\273\277- https://y.com/c/1 # one\n' > "$BomDest"; BomCount=2 ;;
+        later) printf '# zed\nhttps://z.com/c/z\n\n# one\n\357\273\277https://y.com/c/1\n' > "$BomDest"; BomCount=1 ;;
+        later-bullet) printf '# zed\nhttps://z.com/c/z\n\n# one\n\357\273\277- https://y.com/c/1\n' > "$BomDest"; BomCount=1 ;;
+        later-double) printf '\357\273\277https://z.com/c/z\n\n# one\n\357\273\277\357\273\277https://y.com/c/1\n' > "$BomDest"; BomCount=3 ;;
+        indented) printf '# zed\nhttps://z.com/c/z\n\n# one\n  \357\273\277https://y.com/c/1\n' > "$BomDest"; BomCount=1 ;;
+      esac
+      BomEdgeSize=$(wc -c < "$BomDest"); BomEdgeSum=$(cksum < "$BomDest")
+      BomDry=$(PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom-edge/src.md" "$BomDest" 2>/dev/null; printf 'exit=%s.' "$?")
+      check "BOM edge ($BomShape, $BomLocale$BomTag) dry run appends only c/2" "$(printf '%s' "$BomDry" | grep -c '^https://')/$(printf '%s' "$BomDry" | grep -c '^https://y.com/c/2$')" "1/1"
+      check "BOM edge ($BomShape, $BomLocale$BomTag) dry run leaves dest unchanged" "$(cksum < "$BomDest")" "$BomEdgeSum"
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom-edge/src.md" "$BomDest" 2>/dev/null
+      check "BOM edge ($BomShape, $BomLocale$BomTag) first run exit" "$?" 0
+      check "BOM edge ($BomShape, $BomLocale$BomTag) c/1 not appended again" "$(grep -c 'https://y.com/c/1' < "$BomDest")" 1
+      check "BOM edge ($BomShape, $BomLocale$BomTag) c/2 appended once" "$(grep -c 'https://y.com/c/2' < "$BomDest")" 1
+      check "BOM edge ($BomShape, $BomLocale$BomTag) original bytes unchanged" "$(head -c "$BomEdgeSize" < "$BomDest" | cksum)" "$BomEdgeSum"
+      check "BOM edge ($BomShape, $BomLocale$BomTag) BOM count unchanged" "$(LC_ALL=C grep -o $'\357\273\277' < "$BomDest" | wc -l | tr -d ' ')" "$BomCount"
+      BomBefore=$(cksum < "$BomDest")
+      check "BOM edge ($BomShape, $BomLocale$BomTag) second dry run prints nothing" "$(PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" -n "$TmpDir/bom-edge/src.md" "$BomDest" 2>/dev/null; printf .)" "."
+      PATH=$BomPath LC_ALL=$BomLocale "$ScriptPath" "$TmpDir/bom-edge/src.md" "$BomDest" 2>/dev/null
+      check "BOM edge ($BomShape, $BomLocale$BomTag) second run exit" "$?" 0
+      check "BOM edge ($BomShape, $BomLocale$BomTag) second run appends nothing" "$(cksum < "$BomDest")" "$BomBefore"
+    done
+  done
+done
+
 # --- Dest that holds only a UTF-8 BOM (issue #22) ---------------------------
 # A dest that is just EF BB BF ("bom") or EF BB BF plus a newline ("bom-nl")
 # has no content: the first block goes straight after it, with no blank line

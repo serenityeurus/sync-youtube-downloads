@@ -282,6 +282,23 @@ main() {
       split(line, f, /[ \t]+/)
       return (f[1] ~ /^https?:\/\//) ? f[1] : ""
     }
+    # Drop every BOM from the prefix of a dest line, i.e. before the first
+    # character that is not a blank, a "-" or a BOM, so a doubled BOM, a BOM
+    # on a later line (a concatenated or hand-edited file) and one between
+    # the bullet and the URL all leave the URL recognisable (issue #20).
+    # BOMs elsewhere in the line (in a name, say) are left alone. Without a
+    # BOM in the prefix the line comes back identical.
+    function strip_prefix_boms(s,   out, c) {
+      out = ""
+      while (s != "") {
+        if (index(s, bom) == 1) { s = substr(s, length(bom) + 1); continue }
+        c = substr(s, 1, 1)
+        if (c != " " && c != "\t" && c != "-") break
+        out = out c
+        s = substr(s, 2)
+      }
+      return out s
+    }
     # Single-quote for a POSIX shell: each embedded quote becomes '\''.
     # Built by hand because gsub replacement handling of "\\" and "&"
     # differs between awk implementations.
@@ -309,10 +326,11 @@ main() {
     }
     phase == "dest" {                           # destination: collect URLs
       sub(/\r$/, "")
-      # A BOM before the first line would make its URL unrecognised and the
-      # channel get appended again. Only the copy read here is stripped; the
-      # file itself is append-only, so its BOM bytes stay intact.
-      if (FNR == 1 && index($0, bom) == 1) $0 = substr($0, length(bom) + 1)
+      # A BOM before a URL, on line 1 or any later line, doubled or not,
+      # would make the URL unrecognised and the channel get appended again.
+      # Only the copy read here is stripped; the file itself is append-only,
+      # so its BOM bytes stay intact.
+      $0 = strip_prefix_boms($0)
       u = first_url($0)
       if (u != "") seen[url_key(u)] = 1
       next
@@ -362,7 +380,8 @@ main() {
     # dest of exactly the BOM also skips the newline fix: it is treated like
     # an empty dest and the first block follows the BOM directly. The BOM
     # bytes themselves are never rewritten; this only decides the separator.
-    # A BOM later in the file (doubled, mid-file) is not special here (#20).
+    # Only this separator logic is limited to a single leading BOM; a doubled
+    # or later BOM only matters to the dedupe above (#20).
     dest_size=$(wc -c < "$dest_file" | tr -d ' ')
     dest_bom_whole_line=""
     if [ "$(head -c "$BomSize" < "$dest_file" | od -An -tx1 | tr -d ' \n')" = "$BomHex" ] \
